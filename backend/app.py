@@ -1,0 +1,567 @@
+import json
+import os
+import re
+import secrets
+import time
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from datetime import timedelta
+from typing import Literal
+from urllib.parse import urlencode
+
+import httpx
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from psycopg.types.json import Jsonb
+
+from . import core, media, social, workflow
+from .ai import GenerationError, Ollama, next_run
+from .schemas import AIConfig, Choice, Login, Member, Plan, PostEdit, Profile, Register, Revision, Settings
+
+
+@asynccontextmanager
+async def lifespan(app):
+    core.validate_runtime()
+    core.MEDIA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    yield
+
+
+app = FastAPI(title="Postroom", docs_url=None, redoc_url=None, openapi_url=None,lifespan=lifespan)
+DIST = core.ROOT / "frontend/dist"
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    if request.method not in {"GET","HEAD","OPTIONS"}:
+        if request.headers.get("origin") != core.ORIGIN or request.headers.get("x-postroom") != "1":
+            return JSONResponse({"detail":"Request origin could not be verified."},status_code=403)
+    size = request.headers.get("content-length")
+    max_length = media.LIMIT + 65_536 if request.headers.get("content-type","").startswith("multipart/form-data") else 96_000
+    if size and (not size.isdigit() or len(size)>10 or int(size)>max_length):
+        return JSONResponse({"detail":"Request body is too large."},status_code=413)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    )
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request, exc):
+    text = "; ".join(f"{item['loc'][-1]}: {item['msg']}" for item in exc.errors()[:4])
+    return JSONResponse({"detail":text},status_code=422)
+
+
+@app.get("/api/health")
+def health():
+    with core.db() as conn:
+        migration = conn.execute("SELECT max(version) AS latest FROM migrations").fetchone()
+    return {"status":"ok","database":"postgresql","migration":migration["latest"]}
+
+
+@app.post("/api/auth/register",status_code=201)
+def register(body: Register,request: Request,response: Response):
+    if os.getenv("ALLOW_REGISTRATION","true").lower() != "true":
+        raise HTTPException(403,"Registration is disabled.")
+    core.rate_limit("registration:" + (request.client.host if request.client else "unknown"),10,900)
+    with core.db() as conn:
+        actor = conn.execute(
+            """INSERT INTO users(name,email,password_hash) VALUES (%s,%s,%s)
+               ON CONFLICT DO NOTHING RETURNING id,name,email""",
+            (body.name,body.email,core.PASSWORDS.hash(body.password))
+        ).fetchone()
+        if not actor:
+            raise HTTPException(409,"An account is already registered with this email.")
+        core.new_session(conn,response,actor["id"])
+        return actor
+
+
+@app.post("/api/auth/login")
+def login(body: Login,request: Request,response: Response):
+    key = request.client.host if request.client else "unknown"
+    core.rate_limit("auth-ip:" + key,30,900)
+    core.rate_limit("auth-user:" + core.digest(body.email),8,900)
+    with core.db() as conn:
+        row = conn.execute("SELECT * FROM users WHERE email=%s",(body.email,)).fetchone()
+        valid = core.matches_password(body.password,row["password_hash"] if row else core.DUMMY_HASH)
+        if not row or not valid:
+            raise HTTPException(401,"Email or password is incorrect.")
+        core.new_session(conn,response,row["id"])
+        return {key:row[key] for key in ("id","name","email")}
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request,response: Response):
+    with core.db() as conn:
+        conn.execute("DELETE FROM sessions WHERE token_hash=%s",(core.session_hash(request),))
+    response.delete_cookie(core.COOKIE)
+    return {"ok":True}
+
+
+@app.post("/api/auth/password")
+def password(body: dict,request: Request):
+    current,new = body.get("current"),body.get("password")
+    if not isinstance(current,str) or not isinstance(new,str) or len(current)>256 or not 12<=len(new)<=256:
+        raise HTTPException(422,"Enter the current password and a new password of 12–256 characters.")
+    with core.db() as conn:
+        actor = core.user(conn,request)
+        core.rate_limit(f"password:{actor['id']}",8,900)
+        row = conn.execute("SELECT password_hash FROM users WHERE id=%s FOR UPDATE",(actor["id"],)).fetchone()
+        if not core.matches_password(current,row["password_hash"]):
+            raise HTTPException(403,"Current password is incorrect.")
+        conn.execute("UPDATE users SET password_hash=%s WHERE id=%s",(core.PASSWORDS.hash(new),actor["id"]))
+        conn.execute("DELETE FROM sessions WHERE user_id=%s AND token_hash<>%s",(actor["id"],core.session_hash(request)))
+    return {"ok":True}
+
+
+@app.get("/api/me")
+def me(request: Request):
+    with core.db() as conn:
+        actor = core.user(conn,request)
+        businesses = conn.execute(
+            """SELECT b.*,m.role FROM businesses b JOIN members m ON m.business_id=b.id
+               WHERE m.user_id=%s ORDER BY b.id""",(actor["id"],)
+        ).fetchall()
+        return {"user":actor,"businesses":businesses}
+
+
+@app.post("/api/businesses",status_code=201)
+def create_business(body: Profile,request: Request,
+                    frequency: Literal["off","daily","three_weekly","weekly","custom"]="weekly"):
+    with core.db() as conn:
+        actor = core.user(conn,request)
+        cfg = AIConfig(frequency=frequency)
+        zone = Settings(timezone=os.getenv("APP_TIMEZONE","Asia/Kolkata")).timezone
+        row = conn.execute("INSERT INTO businesses(name,timezone) VALUES (%s,%s) RETURNING *",(body.name,zone)).fetchone()
+        bid = row["id"]
+        conn.execute("INSERT INTO members VALUES (%s,%s,'owner')",(bid,actor["id"]))
+        conn.execute("INSERT INTO profiles(business_id,details) VALUES (%s,%s)",(bid,Jsonb(body.model_dump())))
+        conn.execute("INSERT INTO ai_configs VALUES (%s,%s,%s)",(bid,Jsonb(cfg.model_dump()),next_run(cfg,zone)))
+        if frequency != "off":
+            conn.execute(
+                """INSERT INTO generation_jobs(business_id,mode,source,count,ready_at)
+                   VALUES (%s,'plan','onboarding',%s,now()+interval '90 seconds')""",(bid,cfg.batch_size)
+            )
+        core.audit(conn,bid,"business.created",actor["id"])
+        return dict(row,role="owner")
+
+
+def safe_accounts(conn,bid):
+    return conn.execute(
+        """SELECT id,platform,label,external_id,is_default,expires_at,scopes,
+           CASE WHEN expires_at<=now() AND refresh_token IS NULL AND status='connected' THEN 'expired' ELSE status END AS status
+           FROM accounts WHERE business_id=%s AND status<>'disconnected' ORDER BY platform,label""",(bid,)
+    ).fetchall()
+
+
+@app.get("/api/businesses/{bid}")
+def business(bid: int,request: Request):
+    with core.db() as conn:
+        row,_ = core.tenant(conn,request,bid)
+        profile = conn.execute("SELECT * FROM profiles WHERE business_id=%s",(bid,)).fetchone()
+        ai = conn.execute("SELECT settings,next_run_at FROM ai_configs WHERE business_id=%s",(bid,)).fetchone()
+        ai["settings"] = AIConfig.model_validate(ai["settings"]).model_dump()
+        states = conn.execute("SELECT status,count(*) FROM posts WHERE business_id=%s AND deleted_at IS NULL GROUP BY status",
+                              (bid,)).fetchall()
+        posts = conn.execute(
+            "SELECT * FROM posts WHERE business_id=%s AND deleted_at IS NULL ORDER BY id DESC LIMIT 200",(bid,)
+        ).fetchall()
+        notices = conn.execute(
+            "SELECT * FROM notifications WHERE business_id=%s ORDER BY id DESC LIMIT 30",(bid,)
+        ).fetchall()
+        jobs = conn.execute(
+            "SELECT id,state,mode,source,error,created_at FROM generation_jobs WHERE business_id=%s ORDER BY id DESC LIMIT 12",
+            (bid,)
+        ).fetchall()
+        providers = {platform: all(social.credentials(platform)) for platform in core.PLATFORMS}
+        return {"business":row,"profile":profile,"ai":ai,"counts":{x["status"]:x["count"] for x in states},
+                "posts":posts,"notifications":notices,"jobs":jobs,"accounts":safe_accounts(conn,bid),
+                "providers":providers,"public_media_configured":bool(core.MEDIA_ORIGIN)}
+
+
+@app.put("/api/businesses/{bid}/profile")
+def update_profile(bid: int,body: Profile,request: Request):
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid)
+        conn.execute("UPDATE businesses SET name=%s WHERE id=%s",(body.name,bid))
+        conn.execute("UPDATE profiles SET details=%s WHERE business_id=%s",(Jsonb(body.model_dump()),bid))
+        core.audit(conn,bid,"business.profile_updated",actor["id"])
+    return {"ok":True}
+
+
+@app.put("/api/businesses/{bid}/settings")
+def settings(bid: int,body: Settings,request: Request):
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid,owner=True)
+        conn.execute("SELECT id FROM businesses WHERE id=%s FOR UPDATE",(bid,))
+        conn.execute("UPDATE businesses SET timezone=%s,notifications=%s WHERE id=%s",(body.timezone,body.notifications,bid))
+        cfg = conn.execute("SELECT settings FROM ai_configs WHERE business_id=%s FOR UPDATE",(bid,)).fetchone()
+        conn.execute("UPDATE ai_configs SET next_run_at=%s WHERE business_id=%s",
+                     (next_run(AIConfig.model_validate(cfg["settings"]),body.timezone),bid))
+        core.audit(conn,bid,"business.settings_updated",actor["id"])
+    return {"ok":True}
+
+
+@app.get("/api/businesses/{bid}/members")
+def list_members(bid: int,request: Request):
+    with core.db() as conn:
+        core.tenant(conn,request,bid)
+        return conn.execute("SELECT u.id,u.email,u.name,m.role FROM members m JOIN users u ON u.id=m.user_id WHERE business_id=%s ORDER BY u.name",
+                            (bid,)).fetchall()
+
+
+@app.post("/api/businesses/{bid}/members")
+def add_member(bid: int,body: Member,request: Request):
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid,owner=True)
+        row = conn.execute("SELECT id FROM users WHERE email=%s",(body.email.lower(),)).fetchone()
+        if not row:
+            raise HTTPException(404,"This collaborator must first register a Postroom account.")
+        conn.execute("INSERT INTO members VALUES (%s,%s,'editor') ON CONFLICT DO NOTHING",(bid,row["id"]))
+        core.audit(conn,bid,"team.member_added",actor["id"],member_id=row["id"])
+    return {"ok":True}
+
+
+@app.delete("/api/businesses/{bid}/members/{uid}")
+def remove_member(bid: int,uid: int,request: Request):
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid,owner=True)
+        conn.execute("DELETE FROM members WHERE business_id=%s AND user_id=%s AND role='editor'",(bid,uid))
+        core.audit(conn,bid,"team.member_removed",actor["id"],member_id=uid)
+    return {"ok":True}
+
+
+@app.put("/api/businesses/{bid}/ai")
+def configure_ai(bid: int,body: AIConfig,request: Request):
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid,owner=True)
+        row = conn.execute("SELECT timezone FROM businesses WHERE id=%s FOR SHARE",(bid,)).fetchone()
+        conn.execute("UPDATE ai_configs SET settings=%s,next_run_at=%s WHERE business_id=%s",
+                     (Jsonb(body.model_dump()),next_run(body,row["timezone"]),bid))
+        if body.frequency=="off":
+            conn.execute(
+                """UPDATE generation_jobs SET state='cancelled'
+                   WHERE business_id=%s AND source IN ('onboarding','recurring') AND state='queued'""",(bid,)
+            )
+        core.audit(conn,bid,"ai.configured",actor["id"])
+    return {"ok":True}
+
+
+@app.get("/api/businesses/{bid}/ai/health")
+def ai_health(bid: int,request: Request):
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid)
+        row = conn.execute(
+            """SELECT c.settings,p.reference_id FROM ai_configs c JOIN profiles p USING (business_id)
+               WHERE business_id=%s""",(bid,)
+        ).fetchone()
+        cfg = AIConfig.model_validate(row["settings"])
+    core.rate_limit(f"ai-health:{actor['id']}",20,60)
+    try:
+        models = Ollama(cfg).models()
+        text = {"ok":cfg.model in models,"models":models,
+                "message":f"{cfg.model} is ready." if cfg.model in models else f"{cfg.model} is not installed."}
+    except GenerationError as exc:
+        text = {"ok":False,"models":[],"message":str(exc)}
+    reference_ready = row["reference_id"] is not None
+    image = {"ok":reference_ready,"message":"Uploaded reference artwork is ready." if reference_ready
+             else "Upload artwork in Business profile before using uploaded artwork mode.","models":[]}
+    if cfg.image_mode == "comfyui":
+        try:
+            models = media.ComfyUI(cfg).checkpoints()
+            image = {"ok":cfg.image_model in models,"models":models,
+                     "message":f"{cfg.image_model} is ready." if cfg.image_model in models else "Checkpoint not found."}
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            image = {"ok":False,"models":[],"message":"ComfyUI is unavailable."}
+    return {"text":text,"image":image}
+
+
+@app.post("/api/businesses/{bid}/plan",status_code=202)
+def generate_plan(bid: int,body: Plan,request: Request):
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid)
+        core.rate_limit(f"generate:{actor['id']}",20,3600)
+        job = conn.execute(
+            """INSERT INTO generation_jobs(business_id,mode,days,count) VALUES (%s,'plan',%s,%s)
+               ON CONFLICT DO NOTHING RETURNING id,state""",(bid,body.days,body.count)
+        ).fetchone()
+        if not job:
+            job = conn.execute(
+                """UPDATE generation_jobs SET ready_at=now(),days=%s,count=%s,source='manual'
+                   WHERE business_id=%s AND mode='plan' AND state='queued' AND source='onboarding' RETURNING id,state""",
+                (body.days,body.count,bid)
+            ).fetchone()
+        if not job:
+            raise HTTPException(409,"A content plan is already being generated.")
+        core.audit(conn,bid,"generation.requested",actor["id"],job_id=job["id"])
+        return job
+
+
+@app.get("/api/businesses/{bid}/posts/{pid}")
+def get_post(bid: int,pid: int,request: Request):
+    with core.db() as conn:
+        core.tenant(conn,request,bid)
+        row = workflow.post_row(conn,bid,pid)
+        history = conn.execute("""SELECT a.action,a.details,a.created_at,u.name AS actor FROM audit a LEFT JOIN users u ON u.id=a.user_id
+                                  WHERE a.business_id=%s AND a.post_id=%s ORDER BY a.id DESC LIMIT 50""",(bid,pid)).fetchall()
+        return {**row,"history":history}
+
+
+@app.put("/api/businesses/{bid}/posts/{pid}")
+def edit_post(bid: int,pid: int,body: PostEdit,request: Request):
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid)
+        return workflow.edit(conn,workflow.post_row(conn,bid,pid,True),body,actor["id"])
+
+
+@app.post("/api/businesses/{bid}/posts/{pid}/approve")
+@app.post("/api/businesses/{bid}/posts/{pid}/reject")
+def decide_post(bid: int,pid: int,body: Revision,request: Request):
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid)
+        decision = "approve" if request.url.path.endswith("/approve") else "reject"
+        return workflow.decide(conn,workflow.post_row(conn,bid,pid,True),body.revision,decision,actor["id"])
+
+
+@app.post("/api/businesses/{bid}/posts/{pid}/regenerate/{mode}",status_code=202)
+def regenerate_post(bid: int,pid: int,mode: str,body: Revision,request: Request):
+    if mode not in {"caption","image"}:
+        raise HTTPException(404,"Generation mode does not exist.")
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid)
+        core.rate_limit(f"generate:{actor['id']}",20,3600)
+        return workflow.queue_regeneration(conn,workflow.post_row(conn,bid,pid,True),mode,body.revision,actor["id"])
+
+
+@app.delete("/api/businesses/{bid}/posts/{pid}")
+def delete_post(bid: int,pid: int,revision: int,request: Request):
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid)
+        row = workflow.post_row(conn,bid,pid,True)
+        workflow.assert_revision(row,revision)
+        if row["status"] not in {"draft","awaiting_approval","rejected"}:
+            raise HTTPException(409,"Reject this post before deleting it.")
+        workflow.cancel_publication(conn,pid)
+        conn.execute("UPDATE posts SET deleted_at=now() WHERE id=%s",(pid,))
+        core.audit(conn,bid,"post.deleted",actor["id"],pid)
+    return {"ok":True}
+
+
+@app.post("/api/businesses/{bid}/media/{kind}",status_code=201)
+def upload_media(bid: int,kind: str,request: Request,file: UploadFile = File(...)):
+    if kind not in {"creative","logo","reference"}:
+        raise HTTPException(404,"Unknown media type.")
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid)
+        core.rate_limit(f"media:{actor['id']}",40,3600)
+        try:
+            image = media.decode_image(file.file.read(media.LIMIT+1))
+        except ValueError as exc:
+            raise HTTPException(422,str(exc)) from exc
+        item = media.write_media(conn,bid,kind,image,{"engine":"upload"})
+        if kind in {"logo","reference"}:
+            field = "logo_id" if kind=="logo" else "reference_id"
+            conn.execute(f"UPDATE profiles SET {field}=%s WHERE business_id=%s",(item["id"],bid))
+        core.audit(conn,bid,"media.uploaded",actor["id"],media_id=item["id"],kind=kind)
+        return item
+
+
+@app.get("/api/businesses/{bid}/media/{mid}")
+def private_media(bid: int,mid: int,request: Request):
+    with core.db() as conn:
+        core.tenant(conn,request,bid)
+        return FileResponse(media.media_file(conn,bid,mid))
+
+
+@app.get("/public/media/{bid}/{mid}")
+def public_media(bid: int,mid: int,expires: int,sig: str):
+    if not core.MEDIA_ORIGIN or not time.time() < expires <= time.time()+3601 or not secrets.compare_digest(sig,media.media_signature(bid,mid,expires)):
+        raise HTTPException(404,"Image not found.")
+    with core.db() as conn:
+        return FileResponse(media.media_file(conn,bid,mid),media_type="image/jpeg",
+                            headers={"Cache-Control":"private, max-age=300"})
+
+
+@app.post("/api/businesses/{bid}/notifications/read")
+def read_notifications(bid: int,request: Request):
+    with core.db() as conn:
+        core.tenant(conn,request,bid)
+        conn.execute("UPDATE notifications SET read_at=now() WHERE business_id=%s AND read_at IS NULL",(bid,))
+    return {"ok":True}
+
+
+@app.post("/api/businesses/{bid}/oauth/{provider}")
+def oauth_start(bid: int,provider: str,request: Request):
+    if provider not in core.PLATFORMS:
+        raise HTTPException(404,"Unknown platform.")
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid,owner=True)
+        core.rate_limit(f"oauth:{actor['id']}",20,3600)
+        state = secrets.token_urlsafe(32)
+        try:
+            url = social.authorization_url(provider,state)
+        except social.SocialError as exc:
+            raise HTTPException(503,str(exc)) from exc
+        conn.execute("INSERT INTO oauth_states VALUES (%s,%s,%s,%s,%s)",
+                     (core.digest(state),core.session_hash(request),bid,provider,core.utcnow()+timedelta(minutes=10)))
+        return {"url":url}
+
+
+def redirect_accounts(bid, **params):
+    return RedirectResponse(f"/?{urlencode({'view':'accounts','business':bid} | params)}",status_code=303)
+
+
+@app.get("/api/oauth/{provider}/callback")
+def oauth_end(provider: str,request: Request,state: str="",code: str="",error: str=""):
+    with core.db() as conn:
+        row = conn.execute(
+            """DELETE FROM oauth_states WHERE state_hash=%s AND session_hash=%s AND provider=%s AND expires_at>now()
+               RETURNING business_id""",(core.digest(state),core.session_hash(request),provider)
+        ).fetchone()
+        if not row:
+            raise HTTPException(400,"OAuth state is invalid or expired.")
+        bid = row["business_id"]
+        _,actor = core.tenant(conn,request,bid,owner=True)
+    if error or not code:
+        return redirect_accounts(bid,error="Authorization was cancelled or declined.")
+    try:
+        choices = social.exchange(provider,code)
+        if not choices:
+            return redirect_accounts(bid,error="No eligible accounts were returned. Check the platform permissions and account role.")
+    except (social.SocialError,KeyError,TypeError,ValueError) as exc:
+        message = str(exc) if isinstance(exc,social.SocialError) else "The platform returned an incomplete authorization response."
+        return redirect_accounts(bid,error=message)
+    with core.db() as conn:
+        encrypted = core.cipher().encrypt(json.dumps([asdict(x) for x in choices]).encode()).decode()
+        row = conn.execute(
+            """INSERT INTO oauth_choices(session_hash,business_id,provider,encrypted,expires_at)
+               VALUES (%s,%s,%s,%s,now()+interval '10 minutes') RETURNING id""",
+            (core.session_hash(request),bid,provider,encrypted)
+        ).fetchone()
+        core.audit(conn,bid,"oauth.authorized",actor["id"],provider=provider)
+    return redirect_accounts(bid,choice=row["id"])
+
+
+def oauth_choices(conn,request,bid,choice,lock=False):
+    row = conn.execute(
+        """SELECT * FROM oauth_choices WHERE id=%s AND business_id=%s AND session_hash=%s AND expires_at>now()""" +
+        (" FOR UPDATE" if lock else ""),(choice,bid,core.session_hash(request))
+    ).fetchone()
+    if not row:
+        raise HTTPException(404,"The account selection expired. Reconnect to try again.")
+    return row,json.loads(core.cipher().decrypt(row["encrypted"].encode()))
+
+
+@app.get("/api/businesses/{bid}/oauth/choices/{choice}")
+def get_choices(bid: int,choice: int,request: Request):
+    with core.db() as conn:
+        core.tenant(conn,request,bid,owner=True)
+        row,choices = oauth_choices(conn,request,bid,choice)
+        return [{"platform":row["provider"],"label":item["label"],"index":index} for index,item in enumerate(choices)]
+
+
+@app.post("/api/businesses/{bid}/oauth/choices/{choice}")
+def save_choice(bid: int,choice: int,body: Choice,request: Request):
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid,owner=True)
+        conn.execute("SELECT 1 FROM businesses WHERE id=%s FOR UPDATE",(bid,))
+        row,choices = oauth_choices(conn,request,bid,choice,True)
+        if body.choice>=len(choices):
+            raise HTTPException(404,"Account choice not found.")
+        item = choices[body.choice]
+        provider = row["provider"]
+        is_default = not conn.execute("SELECT 1 FROM accounts WHERE business_id=%s AND platform=%s AND is_default",
+                                      (bid,provider)).fetchone()
+        cipher = core.cipher()
+        access = cipher.encrypt(item["token"].encode()).decode()
+        refresh = cipher.encrypt(item["refresh_token"].encode()).decode() if item["refresh_token"] else None
+        account = conn.execute(
+            """INSERT INTO accounts(business_id,platform,external_id,label,token,refresh_token,expires_at,scopes,is_default)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+               ON CONFLICT (business_id,platform,external_id) DO UPDATE SET label=excluded.label,token=excluded.token,
+                 refresh_token=excluded.refresh_token,expires_at=excluded.expires_at,scopes=excluded.scopes,
+                 is_default=(accounts.is_default OR excluded.is_default),status='connected' RETURNING id""",
+            (bid,provider,item["external_id"],item["label"],access,refresh,item["expires_at"],item["scopes"],is_default)
+        ).fetchone()
+        conn.execute("DELETE FROM oauth_choices WHERE id=%s",(choice,))
+        core.audit(conn,bid,"account.connected",actor["id"],account_id=account["id"],provider=provider)
+        return account
+
+
+@app.post("/api/businesses/{bid}/accounts/{aid}/{action}")
+def manage_account(bid: int,aid: int,action: str,request: Request):
+    if action not in {"default","disconnect"}:
+        raise HTTPException(404,"Unknown account action.")
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid,owner=True)
+        conn.execute("SELECT 1 FROM businesses WHERE id=%s FOR UPDATE",(bid,))
+        row = conn.execute("SELECT platform FROM accounts WHERE id=%s AND business_id=%s AND status<>'disconnected' FOR UPDATE",(aid,bid)).fetchone()
+        if not row:
+            raise HTTPException(404,"Account not found.")
+        if action=="default":
+            conn.execute("UPDATE accounts SET is_default=false WHERE business_id=%s AND platform=%s AND is_default",(bid,row["platform"]))
+            conn.execute("UPDATE accounts SET is_default=true WHERE id=%s AND status='connected'",(aid,))
+        else:
+            if conn.execute("SELECT 1 FROM posts WHERE account_id=%s AND status='publishing'",(aid,)).fetchone():
+                raise HTTPException(409,"A post is currently publishing to this account.")
+            conn.execute("UPDATE accounts SET token=NULL,refresh_token=NULL,is_default=false,status='disconnected' WHERE id=%s",(aid,))
+        core.audit(conn,bid,"account." + action,actor["id"],account_id=aid)
+        return {"ok":True}
+
+
+@app.get("/api/businesses/{bid}/analytics")
+def analytics(bid: int,request: Request):
+    with core.db() as conn:
+        core.tenant(conn,request,bid)
+        return conn.execute(
+            """SELECT p.id,p.platform,p.topic,p.published_at,p.external_id,m.values,m.collected_at
+              FROM posts p LEFT JOIN metrics m ON m.post_id=p.id
+              WHERE p.business_id=%s AND p.status='published' ORDER BY p.published_at DESC LIMIT 200""",(bid,)
+        ).fetchall()
+
+
+@app.post("/api/businesses/{bid}/analytics/{pid}")
+def refresh_metrics(bid: int,pid: int,request: Request):
+    with core.db() as conn:
+        _,actor = core.tenant(conn,request,bid)
+        post = workflow.post_row(conn,bid,pid)
+        if post["status"]!="published":
+            raise HTTPException(409,"Metrics are available after publication.")
+        account = conn.execute("SELECT * FROM accounts WHERE business_id=%s AND id=%s AND status='connected'",
+                               (bid,post["account_id"])).fetchone()
+        if not account:
+            raise HTTPException(409,"Reconnect the publishing account to request metrics.")
+    core.rate_limit(f"metrics:{actor['id']}",30,300)
+    try:
+        token,_ = social.refreshed(account)
+        values = social.insights(post["platform"],post["external_id"],account,token)
+    except social.SocialError as exc:
+        if exc.expired:
+            with core.db() as conn:
+                updated = conn.execute("UPDATE accounts SET status='expired' WHERE id=%s AND token=%s AND status='connected'",
+                                       (account["id"],account["token"])).rowcount
+                if updated:
+                    core.notify(conn,bid,"account_expired",f"Reconnect {account['label']} to request metrics.")
+        raise HTTPException(502,str(exc)) from exc
+    with core.db() as conn:
+        conn.execute("""INSERT INTO metrics(business_id,post_id,values) VALUES (%s,%s,%s)
+                        ON CONFLICT(post_id) DO UPDATE SET values=excluded.values,collected_at=now()""",
+                     (bid,pid,Jsonb(values)))
+    return values
+
+
+if (DIST / "assets").is_dir():
+    app.mount("/assets",StaticFiles(directory=DIST / "assets"),name="assets")
+
+
+@app.get("/")
+def homepage():
+    return FileResponse(DIST / "index.html")
