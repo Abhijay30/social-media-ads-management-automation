@@ -10,7 +10,7 @@ model="$(dotenv_value OLLAMA_MODEL qwen3:4b-instruct-2507-q4_K_M)"
 curl -fsS --max-time 5 "http://127.0.0.1:$port/api/health"
 echo
 failed=0
-for worker in scheduler generation publication; do
+for worker in scheduler generation publication growth; do
   file=".local/$worker.pid"
   if [ -s "$file" ] && kill -0 "$(cat "$file")" 2>/dev/null &&
      ps -p "$(cat "$file")" -o command= | grep -F "backend.workers $worker" >/dev/null; then echo "$worker: running"

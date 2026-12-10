@@ -4,7 +4,7 @@ This is a source-only handover for the local TwoByte Ads app. It includes the fr
 
 ## Paste this into your AI coding assistant
 
-> Set up TwoByte Ads from the current extracted project folder. Read HANDOVER.md first. Check the operating system and install the required tools from their official sources where missing. On macOS or Linux, run `bash ./setup.sh --with-images` after the prerequisites are installed. On Windows, use a WSL2 shell for the app and verify that Ollama and ComfyUI are reachable from that shell. Keep all app services bound to localhost for the first run. Let setup create new local secrets. Start and verify the app with `bash ./health-check.sh`, then open http://127.0.0.1:4173 and confirm I can register a new account. Ask only for permissions required by this machine and for any optional social-platform credentials. Verify draft generation with a test profile. Keep generated posts in the approval queue.
+> Set up TwoByte Ads from the current extracted project folder. Read HANDOVER.md first. Check the operating system and install the required tools from their official sources where missing. On macOS or Linux, run `bash ./setup.sh --with-images` after the prerequisites are installed. On Windows, either use a WSL2 shell, or run natively as described in README.md under "Windows (without WSL)". Keep all app services bound to localhost for the first run. Let setup create new local secrets. Start and verify the app with `bash ./health-check.sh`, then open http://127.0.0.1:4173 and confirm I can register a new account. Ask only for permissions required by this machine and for any optional social-platform credentials. Verify draft generation with a test profile. Keep generated posts in the approval queue.
 
 ## Install first
 
@@ -35,18 +35,18 @@ For a text-only first run, use `bash ./setup.sh`. For UI and database verificati
 
 ## Model downloads
 
-- **Caption and planning.** Ollama `qwen3:4b-instruct-2507-q4_K_M`, about 2.50 GB, at `http://127.0.0.1:11434`.
+- **Caption and planning.** Ollama `qwen3.5:4b`, about 3.3 GB, at `http://127.0.0.1:11434`.
 - **Poster artwork.** ComfyUI with `sd_xl_base_1.0.safetensors`, about 6.94 GB, at `http://127.0.0.1:8188`.
 - **App and database.** TwoByte Ads at `http://127.0.0.1:4173` and PostgreSQL 16 at `127.0.0.1:55432`.
 
 Ollama uses its own model store. ComfyUI, the SDXL checkpoint, and generated files stay under the app's ignored `.local/` runtime directory. The SDXL installer verifies the download against the official SHA-256 checksum.
 
-[Qwen model](https://ollama.com/library/qwen3:4b-instruct-2507-q4_K_M) · [Official SDXL checkpoint](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/sd_xl_base_1.0.safetensors)
+[Qwen model](https://ollama.com/library/qwen3.5) · [Official SDXL checkpoint](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/sd_xl_base_1.0.safetensors)
 
 ## Verify the first draft
 
 1. Open [TwoByte Ads](http://127.0.0.1:4173), register and create a new business profile.
-2. Choose **Only when requested** during onboarding to test a single draft. In **AI settings**, choose **Check saved connection** and verify both engines if you installed images.
+2. Choose **Only when requested** during onboarding to test a single draft. In **AI settings**, choose **Test saved settings** and verify both engines if you installed images.
 3. Choose **Generate content** on the overview, request **one draft**, and open **Approval queue** when it finishes. A first poster can take a few minutes while the model loads. Image generation can be verified with the app pointed at an existing compatible ComfyUI endpoint.
 4. Connect social accounts only when ready. Live publishing and metrics require your own app credentials, permissions, and eligible destinations. For Instagram, also configure reachable HTTPS media delivery. [Social API setup](docs/social-setup.md)
 

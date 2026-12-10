@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-for name in scheduler generation publication api; do
+for name in scheduler generation publication growth api; do
   file=".local/$name.pid"
   [ -s "$file" ] || continue
   pid="$(cat "$file")"

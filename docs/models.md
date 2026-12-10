@@ -1,32 +1,87 @@
-# Local AI models
+# AI models
 
-Run `bash ./setup.sh --with-images` from the app directory to install both inference services and start the app. See [handover](../HANDOVER.md) for the prerequisites.
+TwoByte Ads uses **open-weight models only** for client work, so a company's posts, comments and brand data never go to a closed AI provider. Every business can choose its own engines in **AI settings**, and `.env` sets the defaults for new businesses.
 
-## Text with Ollama
+There are two ways to run them:
 
-The default is `qwen3:4b-instruct-2507-q4_K_M`. The Apache 2.0 model is about 2.50 GB. Ollama downloads it to its own model store. To install it on a running Ollama service manually:
+| | Text (plans, captions, comment replies, ad copy, insights) | Images (poster artwork) |
+|---|---|---|
+| **On one machine** (development, demos) | Ollama with `qwen3.5:4b` (about 3.3 GB, runs on a 4 GB GPU or CPU) | ComfyUI with SDXL 1.0 (6.94 GB), or an uploaded reference image |
+| **On a GPU server** (production) | `Qwen/Qwen3.8-27B` served by vLLM or SGLang (FP8 about 31 GB) | ComfyUI with Qwen-Image-2512 (fp8 about 30 GB with its text encoder and VAE) |
+
+All the models named here are released under Apache 2.0, except SDXL (CreativeML Open RAIL++-M).
+
+## Text
+
+### Ollama (on this machine)
 
 ```sh
-ollama pull qwen3:4b-instruct-2507-q4_K_M
+ollama pull qwen3.5:4b
 ```
 
-Set the model and endpoint in `.env` or in **AI settings**. TwoByte Ads validates structured results, retries malformed output, and serializes generation so text and image models compete less for memory.
+Set `TEXT_ENGINE=ollama`, `OLLAMA_BASE_URL` and `OLLAMA_MODEL` in `.env`, or choose **Ollama** in **AI settings**. The model field suggests the models Ollama has installed. TwoByte Ads turns off the model's "thinking" mode, validates every structured answer and retries malformed output.
 
-[Ollama model](https://ollama.com/library/qwen3:4b-instruct-2507-q4_K_M) · [Qwen model card](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507)
+Small models are slow on a laptop (about a minute per post on a GTX 1650) and less reliable at judgement calls, such as spotting sarcasm. Use them to develop and demo, not to serve clients.
 
-## Artwork with ComfyUI
+### Model server (production)
 
-TwoByte Ads uses Stable Diffusion XL 1.0 as the default image engine. The checkpoint is 6.94 GB and is distributed under CreativeML Open RAIL++-M. The installer checks the official SHA-256 hash and installs the tested ComfyUI revision and its Python dependencies under `.local/`. To install this part after a text-only setup:
+Any server that speaks the OpenAI-compatible `/v1/chat/completions` API works: vLLM, SGLang, or a hosted open-model provider.
+
+```sh
+vllm serve Qwen/Qwen3.8-27B-FP8 --max-model-len 32768
+```
+
+Then set:
+
+```
+TEXT_ENGINE=server
+MODEL_SERVER_BASE_URL=http://your-gpu-host:8000
+MODEL_SERVER_MODEL=Qwen/Qwen3.8-27B-FP8
+MODEL_SERVER_API_KEY=        # if the server requires one
+```
+
+TwoByte Ads asks for JSON-schema output, falls back to plain JSON mode if the server rejects it, and stops at once on authentication errors. A single L40S (48 GB) GPU, such as AWS `g6e.xlarge`, runs the 27B model in FP8.
+
+**Per-company fine-tuning.** Train a small LoRA adapter on each company's own posts and results and serve the adapters on one shared base model (vLLM `--enable-lora`). Then put that company's adapter name in **Model or adapter name** in its AI settings. Each company's data trains only its own adapter: platform terms allow using a client's data on that client's behalf, not pooling it across clients.
+
+## Images
+
+TwoByte Ads asks the image model for artwork only. It adds the headline, logo, supporting copy, call to action and contact details itself in Chrome or Playwright Chromium, so poster text is always spelled correctly.
+
+Choose the engine in **AI settings → Creative generation**:
+
+- **ComfyUI (open image model).** Pick the model family, then the file names. The diffusion model field suggests the files ComfyUI has.
+- **Use uploaded reference as artwork.** Uses the image from **Business profile → Reference image** without any image model. This is useful on machines with no suitable GPU.
+
+### ComfyUI families
+
+| Family | Files (ComfyUI folders) | Steps | Notes |
+|---|---|---|---|
+| `sdxl` | `checkpoints/sd_xl_base_1.0.safetensors` | 18 | Installed by `setup.sh --with-images`. Runs on 8 GB+ GPUs. |
+| `qwen_image` | `diffusion_models/qwen_image_2512_fp8_e4m3fn.safetensors`, `text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors`, `vae/qwen_image_vae.safetensors` | 20 | Best quality and in-image text. Needs about 24 GB or more of GPU memory. |
+| `z_image` | `diffusion_models/z_image_turbo_bf16.safetensors`, `text_encoders/qwen_3_4b.safetensors`, `vae/ae.safetensors` | 8 | Fast and lighter alternative. |
+
+To install the local SDXL service after a text-only setup:
 
 ```sh
 bash ./deployment/install-comfyui.sh
 bash ./deployment/start-comfyui.sh
 ```
 
-The local service listens on `127.0.0.1:8188`. For another ComfyUI installation, configure a reachable endpoint and the checkpoint filename in **AI settings**. Use **Check saved connection** before generating.
+The installer checks the official SHA-256 hash and installs the tested ComfyUI revision under `.local/`. The service listens on `127.0.0.1:8188`.
 
-Upload an optional subject photo or illustration in **Business profile → Reference image**. ComfyUI can use it as an image-to-image reference. The reference strength controls how closely the model follows the uploaded composition. Use **Design direction** in the draft editor to change the layout, save, and click **Regenerate image**.
+The Qwen-Image and Z-Image graphs follow ComfyUI's published templates. They have not yet been run against a real GPU server, so check the first images when you set one up.
 
-SDXL draws the subject artwork. TwoByte Ads adds the headline, logo, supporting copy, CTA and any supplied contact information in Chrome or Playwright Chromium. A first SDXL job on an Apple Silicon machine may take a few minutes.
+### Reference images
 
-[ComfyUI manual installation](https://docs.comfy.org/installation/manual_install) · [Official SDXL checkpoint](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/sd_xl_base_1.0.safetensors)
+Upload an optional subject photo or illustration in **Business profile → Reference image**. ComfyUI can use it as an image-to-image reference, and the reference strength controls how closely the model follows it. Use **Design direction** in the draft editor to change the layout, save, and click **Regenerate image**.
+
+## Checking a setup
+
+In **AI settings**, change anything and press **Test these settings** before saving. It reports whether the text model is installed or served and whether the image model files are present. Then press **Save AI settings**.
+
+## Claude (personal testing only)
+
+A `claude` engine runs text and simple vector artwork through a signed-in Claude Code CLI on a personal Claude plan. It is there for the developer's own experiments only and must not be used for client work.
+
+[Qwen3.5 in Ollama](https://ollama.com/library/qwen3.5) · [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) · [Qwen-Image-2512](https://huggingface.co/Qwen/Qwen-Image-2512) · [Z-Image](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) · [SDXL](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0) · [ComfyUI](https://docs.comfy.org/installation/manual_install) · [vLLM](https://docs.vllm.ai)

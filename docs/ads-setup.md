@@ -9,7 +9,7 @@ Run the growth worker alongside the others: `python -m backend.workers growth`. 
 Set `SANDBOX_MODE=true` to try everything without real accounts:
 
 - **Ads → Sandbox Meta Ads / Sandbox Google Ads** connects a simulated ad account. Campaigns run through the same approval, caps and pausing, and spend accrues at about 92% of the daily budget. No money is spent and nothing is sent to Meta or Google.
-- **Comments → Try it with a test comment** adds a comment to any post. Claude sorts and answers it, but the reply is never posted anywhere.
+- **Comments → Try it with a test comment** adds a comment to any post. The AI sorts and answers it, but the reply is never posted anywhere.
 
 Turn the sandbox off in production.
 

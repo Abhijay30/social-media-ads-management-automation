@@ -40,7 +40,7 @@ for index in {1..35}; do
   sleep 0.3
 done
 curl -fsS "$probe/api/health" >/dev/null 2>&1 || { echo "API did not start. See .local/api.log."; false; }
-for worker in scheduler generation publication; do
+for worker in scheduler generation publication growth; do
   if [ -s ".local/$worker.pid" ] && kill -0 "$(cat ".local/$worker.pid")" 2>/dev/null &&
      ps -p "$(cat ".local/$worker.pid")" -o command= | grep -F "backend.workers $worker" >/dev/null; then continue; fi
   run "$worker" .venv/bin/python -m backend.workers "$worker"
