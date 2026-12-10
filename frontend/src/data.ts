@@ -33,7 +33,8 @@ export type Post = {
   error:string|null; uncertain:boolean; history?:{action:string;actor:string|null;created_at:string}[];
 };
 export type AISettings = {
-  ollama_url:string;model:string;image_mode:'template'|'comfyui';image_url:string;image_model:string;
+  text_engine:'ollama'|'server'|'claude';claude_model:string;ollama_url:string;model:string;server_url:string;server_model:string;
+  image_mode:'template'|'comfyui'|'claude';image_url:string;image_model:string;image_family:'sdxl'|'qwen_image'|'z_image';image_text_encoder:string;image_vae:string;
   width:number;height:number;timeout:number;steps:number;temperature:number;image_timeout:number;reference_strength:number;frequency:string;
   custom_days:number[];run_hour:number;batch_size:number;
 };
@@ -42,8 +43,49 @@ export type Snapshot = {
   business:Business; profile:{details:Profile;logo_id:number|null;reference_id:number|null;strategy:{objective?:string;positioning?:string;pillars?:string[]}};
   ai:{settings:AISettings;next_run_at:string|null}; counts:Partial<Record<Status,number>>; accounts:Account[];
   posts:Post[]; notifications:Notice[]; providers:Record<Platform,boolean>;public_media_configured:boolean;
+  badges:{comments:number;ads:number}; sandbox:boolean;
   jobs:{id:number;state:string;mode:string;source:string;error:string|null;created_at:string}[];
 };
+
+export type GrowthSettings = {
+  auto_reply:boolean; auto_reply_categories:('doubt'|'praise')[]; min_confidence:number; max_auto_replies_per_hour:number;
+  comment_sync_minutes:number; comment_window_days:number; learning_enabled:boolean; learning_days:number;
+  ads_monthly_cap:number; ads_max_daily_budget:number;
+};
+export type AdProvider = 'meta_ads'|'google_ads';
+export const adProviderName: Record<AdProvider,string> = {meta_ads:'Meta Ads', google_ads:'Google Ads'};
+export type AdAccount = {id:number; provider:AdProvider; external_id:string; label:string; currency:string; sandbox:boolean;
+  status:'connected'|'expired'; details:{pages?:{id:string;name:string}[]; test_account?:boolean}};
+export type CampaignStatus = 'generating'|'awaiting_approval'|'approved'|'launching'|'active'|'paused'|'completed'|'rejected'|'failed';
+export type Audience = {countries:string[]; age_min:number; age_max:number; locations:string[]; keywords:string[]};
+export type AdCopy = {primary_text?:string; headline?:string; description?:string; link?:string; call_to_action?:string;
+  headlines?:string[]; descriptions?:string[]; page_id?:string};
+export type Campaign = {
+  id:number; post_id:number; ad_account_id:number; provider:AdProvider; name:string; objective:'traffic'|'engagement'|'search';
+  daily_budget:number|string; total_budget:number|string; currency:string; start_at:string; end_at:string; audience:Audience; copy:AdCopy;
+  status:CampaignStatus; revision:number; spend:number|string; metrics:Record<string,number|boolean>; error:string|null; uncertain:boolean;
+  topic:string; platform:Platform; media_ids:number[]; account_label:string; sandbox:boolean; launched_at:string|null; synced_at:string|null;
+};
+export type CommentCategory = 'doubt'|'registration'|'pricing'|'complaint'|'praise'|'spam'|'other';
+export const commentCategoryName: Record<CommentCategory,string> = {
+  doubt:'Doubts', registration:'Registration', pricing:'Pricing & fees', complaint:'Complaints', praise:'Praise', spam:'Spam', other:'Other'
+};
+export type CommentStatus = 'new'|'awaiting_approval'|'approved'|'sending'|'replied'|'skipped'|'hidden'|'failed';
+export type SocialComment = {
+  id:number; post_id:number; platform:Platform; author:string; message:string; commented_at:string; category:CommentCategory|null;
+  sentiment:'positive'|'neutral'|'negative'|null; confidence:number|null; summary:string; status:CommentStatus; reply:string;
+  auto_replied:boolean; replied_at:string|null; error:string|null; is_test:boolean; topic:string;
+};
+export type RankedPost = {id:number; platform:Platform; topic:string; category:string; published_at:string; likes:number; comments:number;
+  shares:number; positive:number; negative:number; engagement:number; score:number};
+export type GuidanceVersion = {id:number; guidance:string; summary:string; insights:{finding:string;evidence:string}[];
+  evidence:{top?:{id:number;topic:string;score:number;likes:number;positive:number}[]}; source:'learning'|'manual'|'undo';
+  active:boolean; created_at:string; author:string|null};
+
+export function money(value:number|string, currency:string) {
+  try { return new Intl.NumberFormat('en-IN',{style:'currency',currency,maximumFractionDigits:2}).format(Number(value)); }
+  catch { return Number(value).toFixed(2)+' '+currency; }
+}
 
 export function root(id:number) { return '/api/businesses/'+id; }
 export function media(id:number, mid:number) { return root(id)+'/media/'+mid; }

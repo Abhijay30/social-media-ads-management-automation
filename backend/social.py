@@ -44,9 +44,10 @@ def scopes(platform):
     if platform == "linkedin":
         return os.getenv("LINKEDIN_SCOPES","openid profile w_member_social").split()
     common = ["pages_show_list","pages_read_engagement"]
+    # Comment automation reads comments and answers them as the Page or professional account.
     if platform == "instagram":
-        return common + ["instagram_basic","instagram_content_publish"]
-    return common + ["pages_manage_posts"]
+        return common + ["instagram_basic","instagram_content_publish","instagram_manage_comments"]
+    return common + ["pages_manage_posts","pages_read_user_content","pages_manage_engagement"]
 
 
 def oauth_callback(platform):
@@ -311,3 +312,26 @@ def insights(platform, external_id, account, token):
     values = (stats.get("elements") or [{}])[0].get("totalShareStatistics",{})
     return {label:values[key] for label,key in (("impressions","impressionCount"),("likes","likeCount"),
                      ("comments","commentCount"),("clicks","clickCount"),("shares","shareCount")) if key in values}
+
+
+def comments(platform, external_id, token, limit=50):
+    """Top-level comments on a published post, newest first, as plain dicts."""
+    target = quote(external_id,safe="")
+    if platform == "facebook":
+        body = json_body(call("GET",f"{GRAPH}/{target}/comments",token=token,params={
+            "fields":"id,from{id,name},message,created_time","filter":"toplevel","order":"reverse_chronological","limit":limit}))
+        return [{"id":str(item["id"]),"author":item.get("from",{}).get("name",""),"author_id":str(item.get("from",{}).get("id","")),
+                 "message":item.get("message",""),"created":item.get("created_time")} for item in body.get("data",[]) if item.get("message")]
+    if platform == "instagram":
+        body = json_body(call("GET",f"{GRAPH}/{target}/comments",token=token,params={
+            "fields":"id,text,username,timestamp,from{id,username}","limit":limit}))
+        return [{"id":str(item["id"]),"author":item.get("username") or item.get("from",{}).get("username",""),
+                 "author_id":str(item.get("from",{}).get("id","")),"message":item.get("text",""),"created":item.get("timestamp")}
+                for item in body.get("data",[]) if item.get("text")]
+    raise SocialError("Comment automation supports Facebook and Instagram.")
+
+
+def reply(platform, comment_id, message, token):
+    target = quote(comment_id,safe="")
+    edge = "replies" if platform == "instagram" else "comments"
+    return remote_id(call("POST",f"{GRAPH}/{target}/{edge}",token=token,data={"message":message},actual_publish=True))

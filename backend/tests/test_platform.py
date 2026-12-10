@@ -17,8 +17,12 @@ from PIL import Image
 from psycopg import sql
 from psycopg.rows import dict_row
 
-from backend import core, creative as design, media, social, workers
-from backend.ai import Copy, GenerationError, Idea, Ollama, Strategy, next_run, similar_topics
+# Fixed engine defaults, set before the backend loads .env (which never overrides), so tests don't depend on local settings.
+os.environ.update(TEXT_ENGINE="ollama", IMAGE_ENGINE="comfyui", COMFYUI_FAMILY="sdxl",
+                  COMFYUI_MODEL="sd_xl_base_1.0.safetensors", OLLAMA_MODEL="qwen3:4b-instruct-2507-q4_K_M")
+
+from backend import core, creative as design, media, social, workers  # noqa: E402
+from backend.ai import Copy, GenerationError, Idea, Ollama, Strategy, Writer, next_run, similar_topics
 from backend.app import app
 from backend.schemas import AIConfig
 
@@ -238,7 +242,7 @@ class DatabaseTests(unittest.TestCase):
                     headline="Build your Python habit",image_prompt="Editorial photograph of student working at a desk",
                     call_to_action="Explore the courses")
         artwork = Image.new("RGB",(512,384),"#d1bf9e")
-        with (patch.object(Ollama,"strategy",return_value=strategy),patch.object(Ollama,"draft",return_value=copy),
+        with (patch.object(Writer,"strategy",return_value=strategy),patch.object(Writer,"draft",return_value=copy),
               patch.object(design,"generate_art",return_value=artwork),patch.object(media.ComfyUI,"release")):
             self.assertTrue(workers.generate_once())
         snap = self.client.get(self.path).json()
@@ -260,7 +264,7 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(item["revision"],2)
         self.assertEqual(item["status"],"awaiting_approval")
         self.assertEqual(self.client.post(path+"/regenerate/caption",json={"revision":2}).status_code,202)
-        with patch.object(Ollama,"draft",return_value=copy.model_copy(update={"caption":"A different Python exercise for your next practice session."})):
+        with patch.object(Writer,"draft",return_value=copy.model_copy(update={"caption":"A different Python exercise for your next practice session."})):
             self.assertTrue(workers.generate_once())
         self.assertIn("different Python exercise",self.client.get(path).json()["caption"])
 

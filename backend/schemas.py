@@ -74,8 +74,8 @@ def endpoint(value, service):
     if parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
         raise ValueError("Remote services must be explicitly configured in the server environment.")
     # Fix service ports to server configuration. This also avoids probing other local applications.
-    default_port = 11434 if service == "OLLAMA" else 8188
-    if parsed.port != default_port or parsed.path not in ("", "/"):
+    default_port = {"OLLAMA": 11434, "COMFYUI": 8188, "MODEL_SERVER": 8000}[service]
+    if parsed.port != default_port or parsed.path not in ("", "/", "/v1"):
         raise ValueError(f"Use the local {service} service on port {default_port} or its configured server URL.")
     return value.rstrip("/")
 
@@ -84,13 +84,30 @@ class AIConfig(Input):
     ollama_url: str = Field(default_factory=lambda: os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"))
     model: str = Field(default_factory=lambda: os.getenv("OLLAMA_MODEL", "qwen3:4b-instruct-2507-q4_K_M"),
                        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,99}$")
-    image_mode: Literal["template", "comfyui"] = "comfyui"
+    # "server" is any OpenAI-compatible open-model server: vLLM or SGLang on your GPU, or a hosted provider.
+    text_engine: Literal["ollama", "server", "claude"] = Field(
+        default_factory=lambda: os.getenv("TEXT_ENGINE", "ollama") if os.getenv("TEXT_ENGINE") in {"server", "claude"} else "ollama")
+    server_url: str = Field(default_factory=lambda: os.getenv("MODEL_SERVER_BASE_URL") or "http://127.0.0.1:8000")
+    # The base model, or a company's LoRA adapter name when the server serves adapters.
+    server_model: str = Field(default_factory=lambda: os.getenv("MODEL_SERVER_MODEL") or "Qwen/Qwen3.8-27B-FP8",
+                              pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,159}$")
+    claude_model: str = Field(default_factory=lambda: os.getenv("CLAUDE_MODEL", "sonnet"),
+                              pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._\[\]-]{0,79}$")
+    image_mode: Literal["template", "comfyui", "claude"] = Field(
+        default_factory=lambda: os.getenv("IMAGE_ENGINE", "comfyui")
+        if os.getenv("IMAGE_ENGINE", "comfyui") in {"template", "comfyui", "claude"} else "comfyui")
     image_url: str = Field(default_factory=lambda: os.getenv("COMFYUI_BASE_URL", "http://127.0.0.1:8188"))
+    image_family: Literal["sdxl", "qwen_image", "z_image"] = Field(
+        default_factory=lambda: os.getenv("COMFYUI_FAMILY", "sdxl")
+        if os.getenv("COMFYUI_FAMILY", "sdxl") in {"sdxl", "qwen_image", "z_image"} else "sdxl")
+    # Empty means the family's standard ComfyUI file name (see media.FAMILIES).
+    image_text_encoder: str = Field(default="", max_length=160)
+    image_vae: str = Field(default="", max_length=160)
     image_model: str = Field(default_factory=lambda: os.getenv("COMFYUI_MODEL", "sd_xl_base_1.0.safetensors"),
                              min_length=1, max_length=160)
     width: int = Field(default=1024, ge=384, le=1200)
     height: int = Field(default=1024, ge=384, le=1350)
-    timeout: int = Field(default=240, ge=20, le=600)
+    timeout: int = Field(default=600, ge=20, le=600)  # an upper bound; slow local models need the room
     steps: int = Field(default=18, ge=4, le=60)
     image_timeout: int = Field(default=600, ge=30, le=1800)
     reference_strength: float = Field(default=.28, ge=.10, le=.65)
@@ -100,10 +117,10 @@ class AIConfig(Input):
     run_hour: int = Field(default=9, ge=0, le=23)
     batch_size: int = Field(default=5, ge=1, le=14)
 
-    @field_validator("ollama_url", "image_url")
+    @field_validator("ollama_url", "image_url", "server_url")
     @classmethod
     def valid_endpoint(cls, value, info):
-        return endpoint(value, "OLLAMA" if info.field_name == "ollama_url" else "COMFYUI")
+        return endpoint(value, {"ollama_url": "OLLAMA", "image_url": "COMFYUI", "server_url": "MODEL_SERVER"}[info.field_name])
 
     @field_validator("custom_days")
     @classmethod
@@ -174,3 +191,109 @@ class Revision(Input):
 
 class Choice(Input):
     choice: int = Field(ge=0, le=499)
+
+
+COMMENT_CATEGORIES = ("doubt", "registration", "pricing", "complaint", "praise", "spam", "other")
+CommentCategory = Literal["doubt", "registration", "pricing", "complaint", "praise", "spam", "other"]
+
+
+class GrowthSettings(Input):
+    auto_reply: bool = True
+    # Only these categories are answered without review. Everything else waits for approval.
+    auto_reply_categories: list[Literal["doubt", "praise"]] = Field(default_factory=lambda: ["praise", "doubt"], max_length=2)
+    min_confidence: float = Field(default=.75, ge=.5, le=1)
+    max_auto_replies_per_hour: int = Field(default=20, ge=0, le=200)
+    comment_sync_minutes: int = Field(default=10, ge=5, le=240)
+    comment_window_days: int = Field(default=14, ge=1, le=60)
+    learning_enabled: bool = True
+    learning_days: int = Field(default=7, ge=1, le=30)
+    # 0 disables paid promotion until the owner sets a cap.
+    ads_monthly_cap: float = Field(default=0, ge=0, le=10_000_000)
+    ads_max_daily_budget: float = Field(default=0, ge=0, le=1_000_000)
+
+    @field_validator("auto_reply_categories")
+    @classmethod
+    def unique_categories(cls, value):
+        return list(dict.fromkeys(value))
+
+
+class Audience(Input):
+    countries: list[str] = Field(default_factory=lambda: ["IN"], min_length=1, max_length=10)
+    age_min: int = Field(default=18, ge=18, le=65)
+    age_max: int = Field(default=65, ge=18, le=65)
+    locations: list[str] = Field(default_factory=list, max_length=10)
+    keywords: list[str] = Field(default_factory=list, max_length=30)
+
+    @field_validator("countries")
+    @classmethod
+    def country_codes(cls, value):
+        codes = [item.strip().upper() for item in value]
+        if any(not re.fullmatch(r"[A-Z]{2}", code) for code in codes):
+            raise ValueError("Use two-letter country codes such as IN or US.")
+        return list(dict.fromkeys(codes))
+
+    @field_validator("locations", "keywords")
+    @classmethod
+    def short_terms(cls, value):
+        terms = [item.strip() for item in value if item.strip()]
+        if any(len(term) > 80 for term in terms):
+            raise ValueError("Keep each location or keyword under 80 characters.")
+        return list(dict.fromkeys(terms))
+
+
+class AdCopyInput(Input):
+    primary_text: str = Field(default="", max_length=2000)
+    headline: str = Field(default="", max_length=255)
+    description: str = Field(default="", max_length=255)
+    link: str = Field(default="", max_length=500)
+    call_to_action: Literal["LEARN_MORE", "SIGN_UP", "CONTACT_US", "APPLY_NOW", "BOOK_NOW", "GET_QUOTE"] = "LEARN_MORE"
+    headlines: list[Annotated[str, StringConstraints(max_length=30)]] = Field(default_factory=list, max_length=15)
+    descriptions: list[Annotated[str, StringConstraints(max_length=90)]] = Field(default_factory=list, max_length=4)
+
+    @field_validator("link")
+    @classmethod
+    def https_link(cls, value):
+        if value and urlsplit(value).scheme not in {"https", "http"}:
+            raise ValueError("Use a full website address beginning with https://.")
+        return value
+
+
+class CampaignDraft(Input):
+    post_id: int
+    ad_account_id: int
+    objective: Literal["traffic", "engagement", "search"] = "traffic"
+    daily_budget: float = Field(gt=0, le=1_000_000)
+    days: int = Field(default=7, ge=1, le=90)
+    start_at: datetime | None = None
+    audience: Audience = Field(default_factory=Audience)
+    link: str = Field(default="", max_length=500)
+
+
+class CampaignEdit(Input):
+    revision: int = Field(ge=1)
+    daily_budget: float = Field(gt=0, le=1_000_000)
+    days: int = Field(ge=1, le=90)
+    start_at: datetime
+    audience: Audience
+    copy_: AdCopyInput = Field(alias="copy")
+
+    @field_validator("start_at")
+    @classmethod
+    def aware(cls, value):
+        if value.tzinfo is None:
+            raise ValueError("Include the timezone offset.")
+        return value.astimezone(timezone.utc)
+
+
+class ReplyDecision(Input):
+    reply: str = Field(default="", max_length=1000)
+
+
+class TestComment(Input):
+    post_id: int
+    message: str = Field(min_length=1, max_length=1000)
+    author: str = Field(default="Test visitor", min_length=1, max_length=80)
+
+
+class GuidanceEdit(Input):
+    guidance: str = Field(max_length=3000)

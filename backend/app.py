@@ -16,8 +16,8 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from psycopg.types.json import Jsonb
 
-from . import core, media, social, workflow
-from .ai import GenerationError, Ollama, next_run
+from . import ads, core, growth_api, media, social, workflow
+from .ai import Claude, GenerationError, engine, next_run
 from .schemas import AIConfig, Choice, Login, Member, Plan, PostEdit, Profile, Register, Revision, Settings
 
 
@@ -29,6 +29,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Postroom", docs_url=None, redoc_url=None, openapi_url=None,lifespan=lifespan)
+app.include_router(growth_api.router)
 DIST = core.ROOT / "frontend/dist"
 
 
@@ -145,6 +146,7 @@ def create_business(body: Profile,request: Request,
         conn.execute("INSERT INTO members VALUES (%s,%s,'owner')",(bid,actor["id"]))
         conn.execute("INSERT INTO profiles(business_id,details) VALUES (%s,%s)",(bid,Jsonb(body.model_dump())))
         conn.execute("INSERT INTO ai_configs VALUES (%s,%s,%s)",(bid,Jsonb(cfg.model_dump()),next_run(cfg,zone)))
+        conn.execute("INSERT INTO growth_state(business_id) VALUES (%s) ON CONFLICT DO NOTHING",(bid,))
         if frequency != "off":
             conn.execute(
                 """INSERT INTO generation_jobs(business_id,mode,source,count,ready_at)
@@ -182,7 +184,11 @@ def business(bid: int,request: Request):
             (bid,)
         ).fetchall()
         providers = {platform: all(social.credentials(platform)) for platform in core.PLATFORMS}
-        return {"business":row,"profile":profile,"ai":ai,"counts":{x["status"]:x["count"] for x in states},
+        badges = conn.execute(
+            """SELECT (SELECT count(*) FROM comments WHERE business_id=%s AND status IN ('awaiting_approval','failed')) AS comments,
+                      (SELECT count(*) FROM ad_campaigns WHERE business_id=%s AND status='awaiting_approval') AS ads""",
+            (bid,bid)).fetchone()
+        return {"badges":badges,"sandbox":ads.sandbox_enabled(),"business":row,"profile":profile,"ai":ai,"counts":{x["status"]:x["count"] for x in states},
                 "posts":posts,"notifications":notices,"jobs":jobs,"accounts":safe_accounts(conn,bid),
                 "providers":providers,"public_media_configured":bool(core.MEDIA_ORIGIN)}
 
@@ -257,28 +263,49 @@ def configure_ai(bid: int,body: AIConfig,request: Request):
 
 @app.get("/api/businesses/{bid}/ai/health")
 def ai_health(bid: int,request: Request):
+    """Checks the saved settings."""
+    return check_ai(bid,request,None)
+
+
+@app.post("/api/businesses/{bid}/ai/health")
+def ai_health_draft(bid: int,body: AIConfig,request: Request):
+    """Checks settings as they are on screen, before they are saved."""
+    return check_ai(bid,request,body)
+
+
+def check_ai(bid,request,draft):
     with core.db() as conn:
         _,actor = core.tenant(conn,request,bid)
         row = conn.execute(
             """SELECT c.settings,p.reference_id FROM ai_configs c JOIN profiles p USING (business_id)
                WHERE business_id=%s""",(bid,)
         ).fetchone()
-        cfg = AIConfig.model_validate(row["settings"])
+        cfg = draft or AIConfig.model_validate(row["settings"])
     core.rate_limit(f"ai-health:{actor['id']}",20,60)
     try:
-        models = Ollama(cfg).models()
-        text = {"ok":cfg.model in models,"models":models,
-                "message":f"{cfg.model} is ready." if cfg.model in models else f"{cfg.model} is not installed."}
+        name = {"claude":cfg.claude_model,"server":cfg.server_model}.get(cfg.text_engine,cfg.model)
+        models = engine(cfg).models()
+        ready = {"claude":f"Claude ({name}) is signed in and ready.","server":f"The model server is serving {name}."}
+        missing = "is not served by the model server." if cfg.text_engine == "server" else "is not installed."
+        text = {"ok":name in models,"models":models,
+                "message":ready.get(cfg.text_engine,f"{name} is ready.") if name in models else f"{name} {missing}"}
     except GenerationError as exc:
         text = {"ok":False,"models":[],"message":str(exc)}
     reference_ready = row["reference_id"] is not None
     image = {"ok":reference_ready,"message":"Uploaded reference artwork is ready." if reference_ready
-             else "Upload artwork in Business profile before using uploaded artwork mode.","models":[]}
-    if cfg.image_mode == "comfyui":
+             else "No artwork uploaded yet: add a reference image in Business profile, or choose another image engine.","models":[]}
+    if cfg.image_mode == "claude":
+        try:
+            ready = cfg.claude_model in Claude(cfg).models()
+            image = {"ok":ready,"models":[],"message":f"Claude ({cfg.claude_model}) will draw vector artwork."}
+        except GenerationError as exc:
+            image = {"ok":False,"models":[],"message":str(exc)}
+    elif cfg.image_mode == "comfyui":
         try:
             models = media.ComfyUI(cfg).checkpoints()
             image = {"ok":cfg.image_model in models,"models":models,
-                     "message":f"{cfg.image_model} is ready." if cfg.image_model in models else "Checkpoint not found."}
+                     "message":f"{cfg.image_model} is ready." if cfg.image_model in models
+                     else f"{cfg.image_model} was not found in ComfyUI's {'checkpoints' if cfg.image_family == 'sdxl' else 'diffusion_models'} folder."}
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             image = {"ok":False,"models":[],"message":"ComfyUI is unavailable."}
     return {"text":text,"image":image}
@@ -400,14 +427,14 @@ def read_notifications(bid: int,request: Request):
 
 @app.post("/api/businesses/{bid}/oauth/{provider}")
 def oauth_start(bid: int,provider: str,request: Request):
-    if provider not in core.PLATFORMS:
+    if provider not in core.PLATFORMS and provider not in ads.PROVIDERS:
         raise HTTPException(404,"Unknown platform.")
     with core.db() as conn:
         _,actor = core.tenant(conn,request,bid,owner=True)
         core.rate_limit(f"oauth:{actor['id']}",20,3600)
         state = secrets.token_urlsafe(32)
         try:
-            url = social.authorization_url(provider,state)
+            url = (ads.authorization_url if provider in ads.PROVIDERS else social.authorization_url)(provider,state)
         except social.SocialError as exc:
             raise HTTPException(503,str(exc)) from exc
         conn.execute("INSERT INTO oauth_states VALUES (%s,%s,%s,%s,%s)",
@@ -415,8 +442,8 @@ def oauth_start(bid: int,provider: str,request: Request):
         return {"url":url}
 
 
-def redirect_accounts(bid, **params):
-    return RedirectResponse(f"/?{urlencode({'view':'accounts','business':bid} | params)}",status_code=303)
+def redirect_accounts(bid, view="accounts", **params):
+    return RedirectResponse(f"/?{urlencode({'view':view,'business':bid} | params)}",status_code=303)
 
 
 @app.get("/api/oauth/{provider}/callback")
@@ -430,15 +457,16 @@ def oauth_end(provider: str,request: Request,state: str="",code: str="",error: s
             raise HTTPException(400,"OAuth state is invalid or expired.")
         bid = row["business_id"]
         _,actor = core.tenant(conn,request,bid,owner=True)
+    view = "ads" if provider in ads.PROVIDERS else "accounts"
     if error or not code:
-        return redirect_accounts(bid,error="Authorization was cancelled or declined.")
+        return redirect_accounts(bid,view,error="Authorization was cancelled or declined.")
     try:
-        choices = social.exchange(provider,code)
+        choices = (ads.exchange if provider in ads.PROVIDERS else social.exchange)(provider,code)
         if not choices:
-            return redirect_accounts(bid,error="No eligible accounts were returned. Check the platform permissions and account role.")
+            return redirect_accounts(bid,view,error="No eligible accounts were returned. Check the platform permissions and account role.")
     except (social.SocialError,KeyError,TypeError,ValueError) as exc:
         message = str(exc) if isinstance(exc,social.SocialError) else "The platform returned an incomplete authorization response."
-        return redirect_accounts(bid,error=message)
+        return redirect_accounts(bid,view,error=message)
     with core.db() as conn:
         encrypted = core.cipher().encrypt(json.dumps([asdict(x) for x in choices]).encode()).decode()
         row = conn.execute(
@@ -447,7 +475,7 @@ def oauth_end(provider: str,request: Request,state: str="",code: str="",error: s
             (core.session_hash(request),bid,provider,encrypted)
         ).fetchone()
         core.audit(conn,bid,"oauth.authorized",actor["id"],provider=provider)
-    return redirect_accounts(bid,choice=row["id"])
+    return redirect_accounts(bid,view,choice=row["id"])
 
 
 def oauth_choices(conn,request,bid,choice,lock=False):
@@ -478,6 +506,20 @@ def save_choice(bid: int,choice: int,body: Choice,request: Request):
             raise HTTPException(404,"Account choice not found.")
         item = choices[body.choice]
         provider = row["provider"]
+        if provider in ads.PROVIDERS:
+            cipher = core.cipher()
+            account = conn.execute(
+                """INSERT INTO ad_accounts(business_id,provider,external_id,label,currency,token,refresh_token,expires_at,details)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (business_id,provider,external_id) DO UPDATE SET label=excluded.label,token=excluded.token,
+                     refresh_token=excluded.refresh_token,expires_at=excluded.expires_at,details=excluded.details,
+                     currency=excluded.currency,status='connected' RETURNING id""",
+                (bid,provider,item["external_id"],item["label"],item["currency"],cipher.encrypt(item["token"].encode()).decode(),
+                 cipher.encrypt(item["refresh_token"].encode()).decode() if item["refresh_token"] else None,
+                 item["expires_at"],Jsonb(item["details"]))).fetchone()
+            conn.execute("DELETE FROM oauth_choices WHERE id=%s",(choice,))
+            core.audit(conn,bid,"ads.account_connected",actor["id"],account_id=account["id"],provider=provider)
+            return account
         is_default = not conn.execute("SELECT 1 FROM accounts WHERE business_id=%s AND platform=%s AND is_default",
                                       (bid,provider)).fetchone()
         cipher = core.cipher()

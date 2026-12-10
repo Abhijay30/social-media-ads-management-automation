@@ -1,13 +1,15 @@
-import {Bell, CalendarDays, ChartNoAxesCombined, ChevronDown, CircleHelp, ClipboardCheck, LayoutGrid, Link2, LogOut, Menu, Plus, Settings2, Sparkles, Store, X} from 'lucide-react';
+import {Bell, CalendarDays, ChartNoAxesCombined, ChevronDown, CircleHelp, ClipboardCheck, LayoutGrid, Lightbulb, Link2, LogOut, Megaphone, Menu, MessagesSquare, Plus, Settings2, Sparkles, Store, X} from 'lucide-react';
 import {useCallback,useEffect,useRef,useState,type FormEvent,type ReactNode} from 'react';
 import {api,errorMessage,root,timeLabel,type Business,type Post,type Profile,type Snapshot,type User} from './data';
 import {APP_NAME,Brand} from './common';
 import {Calendar,Overview,PlanDialog,Review} from './overview';
 import {Accounts,AI,Analytics,Editor,FormShell,ProfileForm,SettingsPage} from './manage';
+import {Ads,Comments,Insights} from './growth';
 
 const nav = [
   {key:'overview',label:'Overview',Icon:LayoutGrid},{key:'calendar',label:'Content calendar',Icon:CalendarDays},
-  {key:'review',label:'Approval queue',Icon:ClipboardCheck},{key:'analytics',label:'Analytics',Icon:ChartNoAxesCombined},
+  {key:'review',label:'Approval queue',Icon:ClipboardCheck},{key:'comments',label:'Comments',Icon:MessagesSquare},
+  {key:'ads',label:'Ads',Icon:Megaphone},{key:'analytics',label:'Analytics',Icon:ChartNoAxesCombined},{key:'insights',label:'Insights',Icon:Lightbulb},
   {key:'profile',label:'Business profile',Icon:Store},{key:'accounts',label:'Social accounts',Icon:Link2},
   {key:'ai',label:'AI settings',Icon:Sparkles},{key:'settings',label:'Settings',Icon:Settings2}
 ];
@@ -105,10 +107,12 @@ export function App(){
         if(e.target.value==='new'){setOnboard(true);setMobile(false);}else{const id=Number(e.target.value);setBusinessId(id);go('overview',id);}
       }}>{businesses.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}<option value="new">Add a business</option></select></label><ChevronDown size={15}/></div>
       <nav aria-label="Workspace navigation">
-        {nav.map(({key,label,Icon},i)=><div key={key}>{(i===0||i===4)&&<span className="nav-label">{i===0?'WORKSPACE':'MANAGE'}</span>}
+        {nav.map(({key,label,Icon},i)=><div key={key}>{(i===0||i===7)&&<span className="nav-label">{i===0?'WORKSPACE':'MANAGE'}</span>}
         <button className={'nav-link '+(page===key&&!showOnboarding?'active':'')} aria-current={page===key&&!showOnboarding?'page':undefined}
           disabled={!businesses.length} onClick={()=>go(key)}><Icon size={19}/>{label}
-          {key==='review'&&!!displayed?.counts.awaiting_approval&&<b>{displayed.counts.awaiting_approval}</b>}</button></div>)}
+          {key==='review'&&!!displayed?.counts.awaiting_approval&&<b>{displayed.counts.awaiting_approval}</b>}
+          {key==='comments'&&!!displayed?.badges.comments&&<b>{displayed.badges.comments}</b>}
+          {key==='ads'&&!!displayed?.badges.ads&&<b>{displayed.badges.ads}</b>}</button></div>)}
       </nav>
       <div className="sidebar-footer"><button className="nav-link" onClick={()=>setShowHelp(true)}><CircleHelp size={19}/> Workspace help</button>
         <div className="user-card"><span className="avatar">{accountInitials}</span><div><strong>{user.name}</strong><small>{displayed?.business.role??'Member'}</small></div>
@@ -150,6 +154,9 @@ export function App(){
           {page==='ai'&&<FormShell><AI key={businessId} snap={displayed} refresh={refresh}/></FormShell>}
           {page==='settings'&&<FormShell><SettingsPage key={businessId} business={displayed.business} refresh={refresh}/></FormShell>}
           {page==='analytics'&&<Analytics key={businessId} snap={displayed}/>}
+          {page==='comments'&&<Comments key={businessId} snap={displayed} refresh={refresh}/>}
+          {page==='ads'&&<Ads key={businessId} snap={displayed} refresh={refresh}/>}
+          {page==='insights'&&<Insights key={businessId} snap={displayed}/>}
         </>}
       </main>
     </div>
@@ -160,7 +167,10 @@ export function App(){
     {showHelp&&<Modal title="Workspace help" close={()=>setShowHelp(false)}><h2>Workspace help</h2><ol className="instructions">
       <li>Set up a business profile with your services, audience, and brand voice.</li><li>Generate a plan or set a recurring cadence in AI settings.</li>
       <li>Review drafts in the approval queue. Check the creative, destination and publishing time.</li>
-      <li>Connect your accounts and approve each post before it enters the publishing queue.</li></ol></Modal>}
+      <li>Connect your accounts and approve each post before it enters the publishing queue.</li>
+      <li>Comments are sorted into categories. Praise and simple doubts are answered automatically; the rest wait in Comments.</li>
+      <li>Promote approved posts from Ads. Nothing spends money until the owner approves it within the monthly cap.</li>
+      <li>Insights shows your best posts and the guidance learned from them, which shapes every new draft.</li></ol></Modal>}
     {toast&&<div className="toast" role="status">{toast}<button className="icon-button" aria-label="Dismiss notification" onClick={()=>setToast('')}><X size={16}/></button></div>}
   </div>;
 }

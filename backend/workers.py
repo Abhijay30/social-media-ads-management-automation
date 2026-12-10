@@ -8,8 +8,8 @@ from datetime import timedelta
 import httpx
 from psycopg.types.json import Jsonb
 
-from . import core, creative as design, media, social
-from .ai import GenerationError, Ollama, fingerprint, next_run, similar_topics, slots
+from . import core, creative as design, growth, media, social
+from .ai import GenerationError, engine, fingerprint, next_run, similar_topics, slots
 from .schemas import AIConfig
 from .workflow import snapshot
 
@@ -59,13 +59,14 @@ def render(brand, creative):
     logo, reference = assets
     creative["direction"] = design.choose_direction(brand["details"],creative["topic"],creative.get("direction"))
     artwork = reference
-    if cfg.image_mode == "comfyui":
+    if cfg.image_mode in {"comfyui","claude"}:
         try:
             artwork = design.generate_art(brand["details"],creative,cfg,reference)
         except httpx.HTTPError as exc:
-            raise media.ImageServiceError("ComfyUI artwork generation failed. Check the service and SDXL checkpoint.") from exc
+            raise media.ImageServiceError("ComfyUI artwork generation failed. Check the service and the image model files.") from exc
     image = design.compose(brand["details"],creative,(cfg.width,cfg.height),artwork,logo)
-    return image, {"engine":cfg.image_mode,"model":cfg.image_model if cfg.image_mode=="comfyui" else None,
+    model = {"comfyui":cfg.image_model,"claude":cfg.claude_model}.get(cfg.image_mode)
+    return image, {"engine":cfg.image_mode,"model":model,
                    "reference_id":brand["reference_id"],"logo_id":brand["logo_id"],"creative":creative,
                    "brand":{"name":brand["details"]["name"],"primary":brand["details"]["primary"],"secondary":brand["details"]["secondary"]}}
 
@@ -79,8 +80,9 @@ def plan(job, brand, model):
             """SELECT scheduled_at FROM posts WHERE business_id=%s AND scheduled_at>now() AND deleted_at IS NULL
                AND status<>'rejected'""",(business_id,)
         ).fetchall()
+        guidance = growth.active_guidance(conn,business_id)
     excluded = [row["title"] for row in recent[:22]]
-    ideas = model.strategy(brand["details"],excluded,job["count"],job["days"])
+    ideas = model.strategy(brand["details"],excluded,job["count"],job["days"],guidance=guidance)
     used_titles = [row["title"] for row in recent]
     unique = []
 
@@ -98,7 +100,7 @@ def plan(job, brand, model):
     if remaining > 0:
         try:
             replacement = model.strategy(brand["details"],excluded + [idea.topic for idea in ideas.ideas],
-                                         remaining,job["days"])
+                                         remaining,job["days"],guidance=guidance)
             collect(replacement.ideas)
         except GenerationError:
             if not unique:
@@ -109,7 +111,7 @@ def plan(job, brand, model):
     cfg = AIConfig.model_validate(brand["settings"])
     platforms = brand["details"]["platforms"]
     copies = [
-        (idea, platform, model.draft(brand["details"],idea.model_dump(),platform))
+        (idea, platform, model.draft(brand["details"],idea.model_dump(),platform,guidance=guidance))
         for index, idea in enumerate(unique) for platform in [platforms[index % len(platforms)]]
     ]
     creative_results = []
@@ -169,12 +171,13 @@ def regenerate(job, brand, model):
     with core.db() as conn:
         post = conn.execute("SELECT * FROM posts WHERE business_id=%s AND id=%s",
                             (job["business_id"],job["post_id"])).fetchone()
+        guidance = growth.active_guidance(conn,job["business_id"])
     creative = dict(post["creative"],topic=post["topic"])
     if job["mode"]=="image":
         result = render(brand,creative)
     else:
         idea = {"topic":post["topic"],"category":post["category"],"angle":"Develop a fresh take on the current topic."}
-        copy = model.draft(brand["details"],idea,post["platform"])
+        copy = model.draft(brand["details"],idea,post["platform"],guidance=guidance)
     with core.db() as conn:
         if job["mode"]=="image":
             image = media.write_media(conn,job["business_id"],"creative",*result)
@@ -217,7 +220,7 @@ def generate_once():
             with core.db() as conn:
                 brand = load_brand(conn,job["business_id"])
             cfg = AIConfig.model_validate(brand["settings"])
-            model = Ollama(cfg)
+            model = engine(cfg)
             if job["mode"]=="plan":
                 plan(job,brand,model)
             else:
@@ -336,11 +339,11 @@ def publish_once():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode",choices=["scheduler","generation","publication"])
+    parser.add_argument("mode",choices=["scheduler","generation","publication","growth"])
     args = parser.parse_args()
     core.validate_runtime()
     logging.basicConfig(level=logging.INFO)
-    worker = {"scheduler":schedule_due,"generation":generate_once,"publication":publish_once}[args.mode]
+    worker = {"scheduler":schedule_due,"generation":generate_once,"publication":publish_once,"growth":growth.tick}[args.mode]
     while True:
         try:
             busy = worker()

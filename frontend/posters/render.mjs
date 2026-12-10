@@ -29,7 +29,8 @@ function readableAccent(value) {
 }
 
 function picture(url, className, alt = '') {
-  if (!url?.startsWith('data:image/png;base64,')) return '';
+  // SVG artwork stays inside <img>, where scripts and external references never run.
+  if (!url?.startsWith('data:image/png;base64,') && !url?.startsWith('data:image/svg+xml;base64,')) return '';
   return `<img class="${className}" src="${escape(url)}" alt="${escape(alt)}">`;
 }
 

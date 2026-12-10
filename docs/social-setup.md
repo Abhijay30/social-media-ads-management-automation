@@ -16,13 +16,15 @@ TwoByte Ads uses the official OAuth authorization-code flows. Add the server-onl
 
 1. Configure a Meta app with Facebook Login and the required Graph products. Set `META_APP_ID` and `META_APP_SECRET`.
 2. Register both exact redirects `${APP_ORIGIN}/api/oauth/facebook/callback` and `${APP_ORIGIN}/api/oauth/instagram/callback`. Use HTTPS where Meta requires it. In development mode, only app roles and eligible test accounts can authorize. Production use can require App Review, Advanced Access and business verification.
-3. For Facebook Pages, authorize `pages_show_list`, `pages_read_engagement`, and `pages_manage_posts`. The Facebook user must have publishing access to the destination Page.
-4. For Instagram, link a professional Business or Creator account to a Facebook Page. Grant `pages_show_list`, `pages_read_engagement`, `instagram_basic`, and `instagram_content_publish`. Set `PUBLIC_MEDIA_ORIGIN` to a public HTTPS origin that forwards only `/public/media/*` to this app. Meta must be able to download the signed JPEG URLs from its servers. TwoByte Ads checks media container readiness before publishing a single image or an image carousel.
+3. For Facebook Pages, authorize `pages_show_list`, `pages_read_engagement`, `pages_manage_posts`, and, for comment replies, `pages_read_user_content` and `pages_manage_engagement`. The Facebook user must have publishing access to the destination Page.
+4. For Instagram, link a professional Business or Creator account to a Facebook Page. Grant `pages_show_list`, `pages_read_engagement`, `instagram_basic`, `instagram_content_publish`, and `instagram_manage_comments`. Set `PUBLIC_MEDIA_ORIGIN` to a public HTTPS origin that forwards only `/public/media/*` to this app. Meta must be able to download the signed JPEG URLs from its servers. TwoByte Ads checks media container readiness before publishing a single image or an image carousel.
 5. Choose the eligible account in Social accounts. Meta credentials are exchanged for a long-lived user token before Page discovery. The application stores the Page credentials and prompts reauthorization when the provider rejects them.
 
 Public Instagram delivery only exposes media through a time-limited signature. A public OAuth callback origin and HTTPS proxy depend on your platform settings and hosting. No proxy or tunnel was provisioned as part of local setup.
 
 [Meta Instagram collection](https://www.postman.com/meta/instagram/documentation/6yqw8pt/instagram-api?entity=request-23987686-e2cfad80-45dd-4111-9ac4-9ae96b9d7ed0) · [Facebook Page Photos](https://developers.facebook.com/docs/graph-api/reference/page/photos/)
+
+Paid ads and comment automation are covered in [Ads, comments and learning setup](ads-setup.md).
 
 ## Reporting and failure handling
 

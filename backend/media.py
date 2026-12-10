@@ -70,15 +70,30 @@ class ImageServiceError(RuntimeError):
     pass
 
 
+# Open image models served through ComfyUI. Files are the standard Comfy-Org repackaged names; settings can override them.
+FAMILIES = {
+    "sdxl": {"label": "SDXL"},
+    # Qwen-Image-2512 (Apache 2.0): diffusion model in models/diffusion_models, encoder in text_encoders, VAE in vae.
+    "qwen_image": {"label": "Qwen-Image", "clip_type": "qwen_image", "shift": 3.1, "cfg": 2.5, "sampler": "euler",
+                   "text_encoder": "qwen_2.5_vl_7b_fp8_scaled.safetensors", "vae": "qwen_image_vae.safetensors"},
+    # Z-Image (Apache 2.0); the Turbo checkpoint needs about 8 steps and no classifier-free guidance.
+    "z_image": {"label": "Z-Image", "clip_type": "lumina2", "shift": 3.0, "cfg": 1.0, "sampler": "res_multistep",
+                "text_encoder": "qwen_3_4b.safetensors", "vae": "ae.safetensors"},
+}
+
+
 class ComfyUI:
     def __init__(self, config):
         self.config = config
         self.url = config.image_url
+        self.family = FAMILIES[getattr(config, "image_family", "sdxl")]
 
     def checkpoints(self):
-        response = httpx.get(f"{self.url}/object_info/CheckpointLoaderSimple", timeout=6, trust_env=False)
+        """Model files ComfyUI can load for the configured family."""
+        node, field = ("CheckpointLoaderSimple","ckpt_name") if self.family["label"] == "SDXL" else ("UNETLoader","unet_name")
+        response = httpx.get(f"{self.url}/object_info/{node}", timeout=6, trust_env=False)
         response.raise_for_status()
-        return response.json()["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"][0]
+        return response.json()[node]["input"]["required"][field][0]
 
     def generate(self, prompt, reference=None, *, dimensions=None, seed=None):
         with httpx.Client(base_url=self.url, timeout=15, trust_env=False) as client:
@@ -92,7 +107,7 @@ class ComfyUI:
                 upload.raise_for_status()
                 filename = upload.json()["name"]
                 graph["4"] = {"class_type":"LoadImage", "inputs":{"image":filename}}
-                graph["9"] = {"class_type":"VAEEncode", "inputs":{"pixels":["4",0],"vae":["1",2]}}
+                graph["9"] = {"class_type":"VAEEncode", "inputs":{"pixels":["4",0],"vae":graph["6"]["inputs"]["vae"]}}
                 graph["5"]["inputs"].update(latent_image=["9",0], denoise=round(1-self.config.reference_strength,2))
             response = client.post("prompt", json={"prompt": graph})
             response.raise_for_status()
@@ -128,6 +143,8 @@ class ComfyUI:
     def workflow(self, prompt, *, dimensions=None, seed=None):
         cfg = self.config
         width,height = dimensions or (cfg.width,cfg.height)
+        if self.family["label"] != "SDXL":
+            return self.transformer_workflow(prompt,width,height,seed)
         return {
             "1":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":cfg.image_model}},
             "2":{"class_type":"CLIPTextEncode","inputs":{"clip":["1",1],"text":prompt}},
@@ -138,6 +155,26 @@ class ComfyUI:
                  "positive":["2",0],"negative":["3",0],"latent_image":["4",0]}},
             "6":{"class_type":"VAEDecode","inputs":{"samples":["5",0],"vae":["1",2]}},
             "8":{"class_type":"PreviewImage","inputs":{"images":["6",0]}}
+        }
+
+    def transformer_workflow(self, prompt, width, height, seed):
+        """Qwen-Image and Z-Image: separate diffusion model, text encoder and VAE files."""
+        cfg,family = self.config,self.family
+        size = lambda value: max(64,value // 16 * 16)
+        return {
+            "10":{"class_type":"UNETLoader","inputs":{"unet_name":cfg.image_model,"weight_dtype":"default"}},
+            "11":{"class_type":"CLIPLoader","inputs":{"clip_name":cfg.image_text_encoder or family["text_encoder"],
+                                                      "type":family["clip_type"]}},
+            "12":{"class_type":"VAELoader","inputs":{"vae_name":cfg.image_vae or family["vae"]}},
+            "13":{"class_type":"ModelSamplingAuraFlow","inputs":{"model":["10",0],"shift":family["shift"]}},
+            "2":{"class_type":"CLIPTextEncode","inputs":{"clip":["11",0],"text":prompt}},
+            "3":{"class_type":"CLIPTextEncode","inputs":{"clip":["11",0],"text":"text, words, logo, watermark, border, blurry, distorted"}},
+            "4":{"class_type":"EmptySD3LatentImage","inputs":{"width":size(width),"height":size(height),"batch_size":1}},
+            "5":{"class_type":"KSampler","inputs":{"seed":seed if seed is not None else secrets.randbits(48),"steps":cfg.steps,
+                 "cfg":family["cfg"],"sampler_name":family["sampler"],"scheduler":"simple","denoise":1,"model":["13",0],
+                 "positive":["2",0],"negative":["3",0],"latent_image":["4",0]}},
+            "6":{"class_type":"VAEDecode","inputs":{"samples":["5",0],"vae":["12",0]}},
+            "8":{"class_type":"PreviewImage","inputs":{"images":["6",0]}},
         }
 
 

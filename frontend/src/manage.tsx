@@ -221,29 +221,64 @@ export function Accounts({snap,refresh}:{snap:Snapshot;refresh:()=>Promise<void>
     })}</div></>;
 }
 
+// Standard Comfy-Org file names for each open image model family; owners can override them.
+const IMAGE_DEFAULTS:Record<AISettings['image_family'],Pick<AISettings,'image_model'|'image_text_encoder'|'image_vae'|'steps'>>={
+  qwen_image:{image_model:'qwen_image_2512_fp8_e4m3fn.safetensors',image_text_encoder:'',image_vae:'',steps:20},
+  z_image:{image_model:'z_image_turbo_bf16.safetensors',image_text_encoder:'',image_vae:'',steps:8},
+  sdxl:{image_model:'sd_xl_base_1.0.safetensors',image_text_encoder:'',image_vae:'',steps:18},
+};
+
 export function AI({snap,refresh}:{snap:Snapshot;refresh:()=>Promise<void>}) {
   const [cfg,setCfg]=useState(snap.ai.settings),[error,setError]=useState(''),[success,setSuccess]=useState(''),[busy,setBusy]=useState(false);
-  const [health,setHealth]=useState<{text:{ok:boolean;message:string};image:{ok:boolean;message:string}}>();
+  type Health={text:{ok:boolean;message:string;models:string[]};image:{ok:boolean;message:string;models:string[]}};
+  const [health,setHealth]=useState<Health>(),[installed,setInstalled]=useState<{text:string[];image:string[]}>({text:[],image:[]});
   const locked=snap.business.role!=='owner';
   const path=root(snap.business.id)+'/ai';
+  const dirty=JSON.stringify(cfg)!==JSON.stringify(snap.ai.settings);
+  // Test the settings as they are on screen, whether or not they are saved yet.
+  async function test(settings:AISettings){
+    const result:Health=await api(path+'/health','POST',settings);
+    setHealth(result);
+    setInstalled(old=>({text:result.text.models.length?result.text.models:old.text,image:result.image.models.length?result.image.models:old.image}));
+  }
+  useEffect(()=>{void test(snap.ai.settings).catch(()=>undefined);},[snap.business.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(()=>{setHealth(undefined);setSuccess('');},[cfg]);
   const input=(key:keyof AISettings,label:string,type='text',min?:number,max?:number,step?:number)=><label>{label}
     <input type={type} value={String(cfg[key])} min={min} max={max} step={step} disabled={locked} required onChange={e=>setCfg({...cfg,[key]:type==='number'?+e.target.value:e.target.value})}/></label>;
+  const choice=(key:'model'|'server_model'|'image_model',label:string,options:string[],hint:string)=><label>{label}
+    <input list={'options-'+key} value={cfg[key]} disabled={locked} required onChange={e=>setCfg({...cfg,[key]:e.target.value})}/>
+    <datalist id={'options-'+key}>{options.map(o=><option key={o} value={o}/>)}</datalist>
+    {options.length>0&&<small className="muted">{hint}: {options.slice(0,6).join(', ')}{options.length>6?'…':''}</small>}</label>;
   async function run(task:()=>Promise<void>){
     setBusy(true);setError('');setSuccess('');
     try{await task();}catch(e){setError(errorMessage(e));}finally{setBusy(false);}
   }
-  return <><PageTitle title="AI settings" body="Set up local generation and choose how often new drafts arrive."
-    actions={<button className="button" disabled={busy} onClick={()=>void run(async()=>setHealth(await api(path+'/health')))}><RefreshCw size={16}/> Check saved connection</button>}/>
-    {health&&<div className={'health '+(health.text.ok&&health.image.ok?'success':'warning')}>{health.text.message} {health.image.message}</div>}
-    <form className="form-stack" onSubmit={e=>{e.preventDefault();void run(async()=>{await api(path,'PUT',cfg);await refresh();setSuccess('AI settings saved.');});}}>
+  return <><PageTitle title="AI settings" body="Choose the open models that write and illustrate posts, and how often new drafts arrive."
+    actions={<button className="button" disabled={busy} onClick={()=>void run(()=>test(cfg))}><RefreshCw size={16}/> Test {dirty?'these':'saved'} settings</button>}/>
+    {health&&<div className={'health '+(health.text.ok&&health.image.ok?'success':'warning')}>{dirty?'Unsaved settings: ':''}{health.text.message} {health.image.message}</div>}
+    <form className="form-stack" onSubmit={e=>{e.preventDefault();void run(async()=>{await api(path,'PUT',cfg);await refresh();await test(cfg).catch(()=>undefined);setSuccess('AI settings saved.');});}}>
       <section className="panel padded form-stack"><h2>Text generation</h2><div className="form-grid">
-        {input('ollama_url','Ollama endpoint')}{input('model','Ollama model')}{input('temperature','Temperature','number',0,1.5,.05)}{input('timeout','Generation timeout (seconds)','number',20,600)}
+        <label>Text engine<select value={cfg.text_engine} disabled={locked} onChange={e=>setCfg({...cfg,text_engine:e.target.value as AISettings['text_engine']})}>
+          <option value="ollama">Ollama (open model on this machine)</option><option value="server">Model server (vLLM, SGLang or a hosted open model)</option>
+          <option value="claude">Claude via Claude Code (personal testing only, not for client work)</option></select></label>
+        {cfg.text_engine==='claude'&&input('claude_model','Claude model (sonnet, opus, haiku)')}
+        {cfg.text_engine==='ollama'&&<>{input('ollama_url','Ollama endpoint')}{choice('model','Ollama model',installed.text,'Installed models')}</>}
+        {cfg.text_engine==='server'&&<>{input('server_url','Model server address')}{choice('server_model','Model or adapter name',installed.text,'Served models')}</>}
+        {cfg.text_engine!=='claude'&&input('temperature','Temperature','number',0,1.5,.05)}
+        {input('timeout','Generation timeout (seconds)','number',20,600)}
       </div></section>
       <section className="panel padded form-stack"><h2>Creative generation</h2><div className="form-grid">
         <label>Image engine<select value={cfg.image_mode} disabled={locked} onChange={e=>setCfg({...cfg,image_mode:e.target.value as AISettings['image_mode']})}>
-          <option value="comfyui">ComfyUI + SDXL</option><option value="template">Use uploaded reference as artwork</option></select></label>
+          <option value="comfyui">ComfyUI (open image model)</option><option value="template">Use uploaded reference as artwork</option>
+          <option value="claude">Claude vector illustration (personal testing only)</option></select></label>
         {input('width','Image width','number',384,1200)}{input('height','Image height','number',384,1350)}
-        {cfg.image_mode==='comfyui'&&<>{input('image_url','ComfyUI endpoint')}{input('image_model','Checkpoint filename')}{input('steps','Sampling steps','number',4,60)}{input('reference_strength','Reference strength','number',.10,.65,.01)}{input('image_timeout','Artwork timeout (seconds)','number',30,1800)}</>}
+        {cfg.image_mode==='claude'&&<>{cfg.text_engine!=='claude'&&input('claude_model','Claude model (sonnet, opus, haiku)')}{input('image_timeout','Artwork timeout (seconds)','number',30,1800)}</>}
+        {cfg.image_mode==='comfyui'&&<><label>Image model family<select value={cfg.image_family} disabled={locked} onChange={e=>{const family=e.target.value as AISettings['image_family'];
+          setCfg({...cfg,image_family:family,...IMAGE_DEFAULTS[family]});}}>
+          <option value="qwen_image">Qwen-Image (best quality)</option><option value="z_image">Z-Image Turbo (fast)</option><option value="sdxl">SDXL (older, small GPUs)</option></select></label>
+        {input('image_url','ComfyUI endpoint')}{choice('image_model',cfg.image_family==='sdxl'?'Checkpoint filename':'Diffusion model filename',installed.image,'Files in ComfyUI')}
+        {cfg.image_family!=='sdxl'&&<><label>Text encoder filename<input value={cfg.image_text_encoder} placeholder="Standard file for this family" disabled={locked} onChange={e=>setCfg({...cfg,image_text_encoder:e.target.value})}/></label>
+          <label>VAE filename<input value={cfg.image_vae} placeholder="Standard file for this family" disabled={locked} onChange={e=>setCfg({...cfg,image_vae:e.target.value})}/></label></>}{input('steps','Sampling steps','number',4,60)}{input('reference_strength','Reference strength','number',.10,.65,.01)}{input('image_timeout','Artwork timeout (seconds)','number',30,1800)}</>}
       </div></section>
       <section className="panel padded form-stack"><h2>Recurring content</h2><div className="form-grid">
         <label>Generation frequency<select value={cfg.frequency} disabled={locked} onChange={e=>setCfg({...cfg,frequency:e.target.value})}>
@@ -254,8 +289,13 @@ export function AI({snap,refresh}:{snap:Snapshot;refresh:()=>Promise<void>}) {
         <label className="check-label" key={day}><input type="checkbox" disabled={locked} checked={cfg.custom_days.includes(i)}
           onChange={e=>setCfg({...cfg,custom_days:e.target.checked?[...cfg.custom_days,i]:cfg.custom_days.filter(d=>d!==i)})}/>{day}</label>)}</div></fieldset>}
         {snap.ai.next_run_at&&<small className="muted">Next run {timeLabel(snap.ai.next_run_at,snap.business.timezone)}</small>}</section>
-      <Feedback error={error} success={success}/>
-      {!locked&&<button className="primary" disabled={busy}>Save AI settings</button>}
+      {!locked&&<div className={'save-bar'+(dirty?' dirty':'')}>
+        <span className="save-state">{dirty?'You have unsaved changes':'All changes saved'}</span>
+        <Feedback error={error} success={success}/>
+        <div className="actions">{dirty&&<button type="button" className="button" disabled={busy} onClick={()=>setCfg(snap.ai.settings)}>Discard changes</button>}
+          <button className="primary" disabled={busy||!dirty}>Save AI settings</button></div>
+      </div>}
+      {locked&&<Feedback error={error} success={success}/>}
     </form></>;
 }
 

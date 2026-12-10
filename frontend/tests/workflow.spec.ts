@@ -24,7 +24,7 @@ test('onboarding, accounts, editor, approval, rejection and calendar use the bac
   await expect(page.getByRole('heading',{name:'Browser Academy'})).toBeVisible();
 
   const business=await page.getByLabel('Switch business').inputValue();
-  execFileSync('.venv/bin/python',['-m','backend.tests.browser_fixture',business,email],{cwd:'..'});
+  execFileSync(process.platform==='win32'?'.venv/Scripts/python.exe':'.venv/bin/python',['-m','backend.tests.browser_fixture',business,email],{cwd:'..'});
   await page.getByRole('button',{name:'Social accounts',exact:true}).click();
   await expect(page.getByRole('heading',{name:'Social accounts'})).toBeVisible();
   await expect(page.getByText('Browser fixture profile',{exact:true})).toBeVisible();

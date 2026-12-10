@@ -1,0 +1,521 @@
+"""Background work after publication: comments, metrics, paid promotion and performance learning."""
+
+import json
+import logging
+from datetime import datetime, timedelta
+from decimal import Decimal
+from statistics import median
+from zoneinfo import ZoneInfo
+
+from fastapi import HTTPException
+from psycopg.types.json import Jsonb
+
+from . import ads, core, media, social
+from .ai import GenerationError, engine
+from .schemas import AIConfig, GrowthSettings
+
+log = logging.getLogger("postroom.growth")
+GROWTH_LOCK = 292233
+LIVE = ("approved", "launching", "active", "paused", "completed")
+MIN_LEARNING_POSTS = 4
+
+
+def growth_settings(raw):
+    return GrowthSettings.model_validate(raw or {})
+
+
+def brand(conn, business_id):
+    row = conn.execute(
+        """SELECT p.details,c.settings AS ai,b.timezone FROM profiles p JOIN ai_configs c USING (business_id)
+           JOIN businesses b ON b.id=p.business_id WHERE p.business_id=%s""", (business_id,)).fetchone()
+    if not row:
+        raise GenerationError("Complete the business profile first.")
+    return row["details"], AIConfig.model_validate(row["ai"]), row["timezone"]
+
+
+def active_guidance(conn, business_id):
+    row = conn.execute("SELECT guidance FROM prompt_versions WHERE business_id=%s AND active", (business_id,)).fetchone()
+    return row["guidance"] if row else ""
+
+
+def due(last, interval):
+    return last is None or last <= core.utcnow() - interval
+
+
+def mark(conn, business_id, column):
+    conn.execute(f"UPDATE growth_state SET {column}=now() WHERE business_id=%s", (business_id,))
+
+
+# ---------- comments ----------
+
+def sync_comments(business_id, cfg):
+    with core.db() as conn:
+        rows = conn.execute(
+            """SELECT p.id AS post_id,p.platform AS post_platform,p.external_id AS post_external,a.*
+               FROM posts p JOIN accounts a ON a.id=p.account_id AND a.business_id=p.business_id
+               WHERE p.business_id=%s AND p.status='published' AND p.deleted_at IS NULL AND p.external_id IS NOT NULL
+                 AND p.platform IN ('facebook','instagram') AND a.status='connected'
+                 AND p.published_at > now() - make_interval(days=>%s)""", (business_id, cfg.comment_window_days)).fetchall()
+    added = 0
+    for row in rows:
+        try:
+            token, _ = social.refreshed(row)
+            found = social.comments(row["post_platform"], row["post_external"], token)
+        except social.SocialError as exc:
+            with core.db() as conn:
+                if exc.expired and conn.execute("UPDATE accounts SET status='expired' WHERE id=%s AND status='connected'",
+                                                (row["id"],)).rowcount:
+                    core.notify(conn, business_id, "account_expired", f"Reconnect {row['label']} to keep reading comments.")
+                conn.execute("UPDATE growth_state SET last_error=%s WHERE business_id=%s", (str(exc), business_id))
+            continue
+        with core.db() as conn:
+            for item in found:
+                if item["author_id"] and item["author_id"] == row["external_id"]:
+                    continue  # the business's own replies and comments
+                added += conn.execute(
+                    """INSERT INTO comments(business_id,post_id,platform,external_id,author,author_id,message,commented_at)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,COALESCE(%s::timestamptz,now())) ON CONFLICT DO NOTHING""",
+                    (business_id, row["post_id"], row["post_platform"], item["id"], item["author"][:120],
+                     item["author_id"][:80], item["message"][:4000], item["created"])).rowcount
+    return added
+
+
+def analyze_comments(business_id, cfg):
+    with core.db() as conn:
+        pending = conn.execute(
+            """SELECT c.*,p.topic FROM comments c JOIN posts p ON p.id=c.post_id
+               WHERE c.business_id=%s AND c.status='new' ORDER BY c.id LIMIT 10""", (business_id,)).fetchall()
+        if not pending:
+            return False
+        profile, ai_cfg, _ = brand(conn, business_id)
+    batch = [{"index": i, "platform": c["platform"], "author": c["author"], "comment": c["message"][:1500],
+              "on_post_about": c["topic"]} for i, c in enumerate(pending)]
+    results = {r.index: r for r in engine(ai_cfg).analyze_comments(profile, batch).results}
+    with core.db() as conn:
+        recent_auto = conn.execute(
+            """SELECT count(*) FROM comments WHERE business_id=%s AND auto_replied
+               AND (replied_at > now()-interval '1 hour' OR status IN ('approved','sending'))""",
+            (business_id,)).fetchone()["count"]
+        for index, comment in enumerate(pending):
+            result = results.get(index)
+            if result is None:
+                conn.execute("UPDATE comments SET status='awaiting_approval',category='other',summary=%s WHERE id=%s",
+                             ("Not classified. Review manually.", comment["id"]))
+                continue
+            status, auto = "awaiting_approval", False
+            if result.category == "spam":
+                status = "hidden"
+            # A warm thank-you needs no business facts, so praise doesn't have to be marked answerable.
+            elif (cfg.auto_reply and result.category in cfg.auto_reply_categories
+                  and (result.answerable or (result.category == "praise" and result.sentiment == "positive"))
+                  and result.confidence >= cfg.min_confidence and result.reply.strip()
+                  and result.sentiment != "negative" and recent_auto < cfg.max_auto_replies_per_hour):
+                status, auto = "approved", True
+                recent_auto += 1
+            conn.execute(
+                """UPDATE comments SET category=%s,sentiment=%s,confidence=%s,summary=%s,reply=%s,status=%s,auto_replied=%s
+                   WHERE id=%s AND status='new'""",
+                (result.category, result.sentiment, result.confidence, result.summary, result.reply.strip(),
+                 status, auto, comment["id"]))
+            who = comment["author"] or "someone"
+            if result.category == "registration":
+                core.notify(conn, business_id, "lead", f"Registration enquiry from {who}: “{comment['message'][:120]}”")
+            elif result.category == "complaint":
+                core.notify(conn, business_id, "complaint", f"Complaint from {who} needs a reply: “{comment['message'][:120]}”")
+    return True
+
+
+def send_replies(business_id):
+    with core.db() as conn:
+        rows = conn.execute(
+            """UPDATE comments SET status='sending' WHERE id IN (
+                 SELECT id FROM comments WHERE business_id=%s AND status='approved' ORDER BY id LIMIT 5 FOR UPDATE SKIP LOCKED)
+               RETURNING *""", (business_id,)).fetchall()
+    for comment in rows:
+        if comment["is_test"]:
+            with core.db() as conn:
+                conn.execute("""UPDATE comments SET status='replied',replied_at=now(),reply_external_id='sandbox',error=NULL
+                                WHERE id=%s""", (comment["id"],))
+            continue
+        try:
+            with core.db() as conn:
+                account = conn.execute(
+                    """SELECT a.* FROM posts p JOIN accounts a ON a.id=p.account_id AND a.business_id=p.business_id
+                       WHERE p.id=%s AND a.status='connected'""", (comment["post_id"],)).fetchone()
+            if not account:
+                raise social.SocialError("Reconnect the account that published this post.")
+            token, _ = social.refreshed(account)
+            reply_id = social.reply(comment["platform"], comment["external_id"], comment["reply"], token)
+        except social.SocialError as exc:
+            note = " It may have been posted: check the platform before sending again." if exc.uncertain else ""
+            with core.db() as conn:
+                conn.execute("UPDATE comments SET status='failed',error=%s WHERE id=%s", (str(exc) + note, comment["id"]))
+            continue
+        with core.db() as conn:
+            conn.execute("""UPDATE comments SET status='replied',replied_at=now(),reply_external_id=%s,error=NULL
+                            WHERE id=%s""", (reply_id, comment["id"]))
+            core.audit(conn, business_id, "comment.replied", comment_id=comment["id"], auto=comment["auto_replied"])
+    return bool(rows)
+
+
+# ---------- metrics and learning ----------
+
+def sync_metrics(business_id):
+    with core.db() as conn:
+        rows = conn.execute(
+            """SELECT p.id AS post_id,p.platform AS post_platform,p.external_id AS post_external,a.*
+               FROM posts p JOIN accounts a ON a.id=p.account_id AND a.business_id=p.business_id
+               WHERE p.business_id=%s AND p.status='published' AND p.external_id IS NOT NULL AND a.status='connected'
+                 AND p.published_at > now() - interval '45 days'""", (business_id,)).fetchall()
+    for row in rows:
+        try:
+            token, _ = social.refreshed(row)
+            values = social.insights(row["post_platform"], row["post_external"], row, token)
+        except (social.SocialError, KeyError, TypeError, ValueError):
+            continue
+        with core.db() as conn:
+            conn.execute("""INSERT INTO metrics(business_id,post_id,values) VALUES (%s,%s,%s)
+                            ON CONFLICT(post_id) DO UPDATE SET values=excluded.values,collected_at=now()""",
+                         (business_id, row["post_id"], Jsonb(values)))
+
+
+def performance(conn, business_id):
+    """Published posts with metrics, scored as engagement relative to that platform's typical post."""
+    rows = conn.execute(
+        """SELECT p.id,p.platform,p.topic,p.category,p.caption,p.hashtags,p.creative,p.published_at,m.values,
+                  COALESCE(c.positive,0) AS positive,COALESCE(c.negative,0) AS negative
+           FROM posts p JOIN metrics m ON m.post_id=p.id
+           LEFT JOIN (SELECT post_id,count(*) FILTER (WHERE sentiment='positive') AS positive,
+                             count(*) FILTER (WHERE sentiment='negative') AS negative
+                      FROM comments WHERE business_id=%s AND category IS DISTINCT FROM 'spam' GROUP BY post_id) c
+             ON c.post_id=p.id
+           WHERE p.business_id=%s AND p.status='published' AND p.deleted_at IS NULL""",
+        (business_id, business_id)).fetchall()
+    scored = []
+    for row in rows:
+        values = row["values"] or {}
+        likes = int(values.get("likes", values.get("reactions", 0)) or 0)
+        comments = int(values.get("comments", 0) or 0)
+        shares = int(values.get("shares", 0) or 0)
+        engagement = likes + 2 * comments + 3 * shares + 2 * row["positive"] - 3 * row["negative"]
+        scored.append(row | {"likes": likes, "comments": comments, "shares": shares, "engagement": engagement})
+    overall = median([item["engagement"] for item in scored]) if scored else 0
+    for platform in {item["platform"] for item in scored}:
+        group = [item for item in scored if item["platform"] == platform]
+        base = median([item["engagement"] for item in group]) if len(group) >= 2 else overall
+        for item in group:
+            item["score"] = round(item["engagement"] / max(base, 1), 2)
+    return sorted(scored, key=lambda item: (item["score"], item["engagement"]), reverse=True)
+
+
+def learning_brief(conn, item, zone):
+    quotes = conn.execute(
+        """SELECT message FROM comments WHERE post_id=%s AND sentiment='positive' AND category<>'spam'
+           ORDER BY id DESC LIMIT 3""", (item["id"],)).fetchall()
+    local = item["published_at"].astimezone(zone) if item["published_at"] else None
+    return {"topic": item["topic"], "category": item["category"], "platform": item["platform"],
+            "caption": item["caption"][:400], "headline": item["creative"].get("headline", ""),
+            "visual_direction": item["creative"].get("direction", ""), "hashtags": item["hashtags"][:8],
+            "published": local.strftime("%A %H:00") if local else "", "likes": item["likes"],
+            "comments": item["comments"], "positive_comments": item["positive"], "negative_comments": item["negative"],
+            "score": item["score"], "sample_positive_comments": [q["message"][:200] for q in quotes]}
+
+
+def learn(business_id, actor=None):
+    """Analyse performance and replace the active guidance. Returns the new version or None if data is thin."""
+    with core.db() as conn:
+        ranked = performance(conn, business_id)
+        if len(ranked) < MIN_LEARNING_POSTS:
+            return None
+        profile, ai_cfg, timezone = brand(conn, business_id)
+        zone = ZoneInfo(timezone)
+        size = min(5, len(ranked) // 2)
+        top = [learning_brief(conn, item, zone) for item in ranked[:size]]
+        bottom = [learning_brief(conn, item, zone) for item in ranked[-size:]]
+        current = active_guidance(conn, business_id)
+    result = engine(ai_cfg).learn(profile, top, bottom, current)
+    best = ranked[0]
+    evidence = {"top": [{key: item[key] for key in ("id", "topic", "platform", "score", "likes", "positive")} for item in ranked[:size]],
+                "bottom": [{key: item[key] for key in ("id", "topic", "platform", "score", "likes", "positive")} for item in ranked[-size:]]}
+    with core.db() as conn:
+        version = activate(conn, business_id, result.guidance, "learning", actor, result.summary,
+                           [insight.model_dump() for insight in result.insights], evidence)
+        core.notify(conn, business_id, "learning",
+                    f"Top post: “{best['topic']}” ({best['likes']} likes, {best['positive']} positive comments). "
+                    f"Content guidance updated: {result.summary}")
+        core.audit(conn, business_id, "learning.updated", actor, version=version["id"])
+    return version
+
+
+def activate(conn, business_id, guidance, source, actor, summary="", insights=None, evidence=None):
+    conn.execute("UPDATE prompt_versions SET active=false WHERE business_id=%s AND active", (business_id,))
+    return conn.execute(
+        """INSERT INTO prompt_versions(business_id,guidance,summary,insights,evidence,source,active,created_by)
+           VALUES (%s,%s,%s,%s,%s,%s,true,%s) RETURNING *""",
+        (business_id, guidance, summary, Jsonb(insights or []), Jsonb(evidence or {}), source, actor)).fetchone()
+
+
+# ---------- paid promotion ----------
+
+def campaign_hash(campaign):
+    keys = ("id", "revision", "post_id", "ad_account_id", "objective", "daily_budget", "total_budget",
+            "start_at", "end_at", "audience", "copy")
+    return core.digest(json.dumps({key: campaign[key] for key in keys}, sort_keys=True, default=str))
+
+
+def month_bounds(timezone):
+    zone = ZoneInfo(timezone)
+    now = core.utcnow().astimezone(zone)
+    start = datetime(now.year, now.month, 1, tzinfo=zone)
+    end = datetime(now.year + (now.month == 12), now.month % 12 + 1, 1, tzinfo=zone)
+    return start, end
+
+
+def committed(conn, business_id, timezone, exclude=None):
+    """Budget already committed to campaigns starting this month: each campaign can spend at most its total."""
+    start, end = month_bounds(timezone)
+    return conn.execute(
+        """SELECT COALESCE(sum(CASE WHEN status='completed' THEN spend ELSE total_budget END),0) AS total
+           FROM ad_campaigns WHERE business_id=%s AND status = ANY(%s) AND start_at>=%s AND start_at<%s
+             AND id IS DISTINCT FROM %s""", (business_id, list(LIVE), start, end, exclude)).fetchone()["total"]
+
+
+def check_caps(conn, campaign, cfg, timezone):
+    if cfg.ads_monthly_cap <= 0:
+        raise ValueError("Set a monthly ad budget cap on the Ads page before approving paid promotion.")
+    if cfg.ads_max_daily_budget and Decimal(campaign["daily_budget"]) > Decimal(str(cfg.ads_max_daily_budget)):
+        raise ValueError(f"The daily budget is above your limit of {cfg.ads_max_daily_budget:g}.")
+    start, end = month_bounds(timezone)
+    if campaign["start_at"] >= end:
+        return
+    used = committed(conn, campaign["business_id"], timezone, campaign["id"])
+    if used + Decimal(campaign["total_budget"]) > Decimal(str(cfg.ads_monthly_cap)):
+        left = max(Decimal(str(cfg.ads_monthly_cap)) - used, Decimal(0))
+        raise ValueError(f"This campaign's total budget would exceed the monthly cap. {left:.2f} is left this month.")
+
+
+def ad_brief(post):
+    return {"topic": post["topic"], "caption": post["caption"][:1200], "hashtags": post["hashtags"],
+            "headline": post["creative"].get("headline", ""), "call_to_action": post["creative"].get("call_to_action", "")}
+
+
+def write_ad_copy(business_id):
+    with core.db() as conn:
+        campaign = conn.execute(
+            "SELECT * FROM ad_campaigns WHERE business_id=%s AND status='generating' ORDER BY id LIMIT 1",
+            (business_id,)).fetchone()
+        if not campaign:
+            return False
+        post = conn.execute("SELECT * FROM posts WHERE id=%s", (campaign["post_id"],)).fetchone()
+        profile, ai_cfg, _ = brand(conn, business_id)
+    copy = dict(campaign["copy"])
+    audience = dict(campaign["audience"])
+    error = None
+    try:
+        written = engine(ai_cfg).ad_copy(profile, ad_brief(post), campaign["provider"], copy.get("link", ""))
+        copy.update(primary_text=written.primary_text, headline=written.headline[:40], description=written.description[:30])
+        copy["headlines"] = list(dict.fromkeys(h.strip() for h in written.headlines if 0 < len(h.strip()) <= 30))[:15]
+        copy["descriptions"] = list(dict.fromkeys(d.strip() for d in written.descriptions if 0 < len(d.strip()) <= 90))[:4]
+        if not audience.get("keywords"):
+            audience["keywords"] = list(dict.fromkeys(k.strip().lower() for k in written.keywords if k.strip()))[:15]
+    except GenerationError as exc:
+        error = f"The ad copy could not be written automatically ({exc}). Fill it in before approving."
+    with core.db() as conn:
+        conn.execute("""UPDATE ad_campaigns SET copy=%s,audience=%s,status='awaiting_approval',error=%s
+                        WHERE id=%s AND status='generating'""", (Jsonb(copy), Jsonb(audience), error, campaign["id"]))
+        core.notify(conn, business_id, "ad_ready", f"Ad draft for “{post['topic']}” is ready for approval.")
+    return True
+
+
+def launch_ads(business_id):
+    with core.db() as conn:
+        conn.execute("SELECT 1 FROM businesses WHERE id=%s FOR UPDATE", (business_id,))
+        campaign = conn.execute(
+            "SELECT * FROM ad_campaigns WHERE business_id=%s AND status='approved' ORDER BY id LIMIT 1 FOR UPDATE",
+            (business_id,)).fetchone()
+        if not campaign:
+            return False
+        state = conn.execute("""SELECT g.settings,b.timezone FROM growth_state g JOIN businesses b ON b.id=g.business_id
+                                WHERE g.business_id=%s""", (business_id,)).fetchone()
+        post = conn.execute("SELECT * FROM posts WHERE id=%s", (campaign["post_id"],)).fetchone()
+        try:
+            if campaign["approved_hash"] != campaign_hash(campaign):
+                raise ValueError("The campaign changed after approval. Approve it again.")
+            if campaign["end_at"] <= core.utcnow():
+                raise ValueError("The campaign end date has passed.")
+            ads.validate(campaign, post)
+            check_caps(conn, campaign, growth_settings(state["settings"]), state["timezone"])
+            image = media.media_file(conn, business_id, post["media_ids"][0]) if post["media_ids"] else None
+        except HTTPException as exc:
+            conn.execute("UPDATE ad_campaigns SET status='awaiting_approval',error=%s WHERE id=%s",
+                         (f"The post image is unavailable: {exc.detail}", campaign["id"]))
+            return True
+        except ValueError as exc:
+            conn.execute("UPDATE ad_campaigns SET status='awaiting_approval',error=%s WHERE id=%s", (str(exc), campaign["id"]))
+            return True
+        conn.execute("UPDATE ad_campaigns SET status='launching',error=NULL WHERE id=%s", (campaign["id"],))
+        account = conn.execute("SELECT * FROM ad_accounts WHERE id=%s", (campaign["ad_account_id"],)).fetchone()
+    pages = account["details"].get("pages") or []
+    page_id = campaign["copy"].get("page_id") or (pages[0]["id"] if pages else None)
+    try:
+        if account["status"] != "connected":
+            raise ads.LaunchError("Reconnect the ad account before launching.")
+        external = ads.launch(dict(campaign, timezone=state["timezone"]), account, post, image, page_id)
+    except ads.SocialError as exc:
+        created = getattr(exc, "created", {})
+        note = " Parts created before the failure were left paused in the ad account." if created else ""
+        if exc.uncertain:
+            note += " The platform did not confirm the final step: check the ad account before relaunching."
+        with core.db() as conn:
+            conn.execute("UPDATE ad_campaigns SET status='failed',error=%s,external=%s,uncertain=%s WHERE id=%s",
+                         (str(exc) + note, Jsonb(created), exc.uncertain, campaign["id"]))
+            if exc.expired:
+                conn.execute("UPDATE ad_accounts SET status='expired' WHERE id=%s", (account["id"],))
+            core.notify(conn, business_id, "ad_failed", f"Ad for “{post['topic']}” did not launch: {exc}")
+        return True
+    with core.db() as conn:
+        conn.execute("""UPDATE ad_campaigns SET status='active',external=%s,launched_at=now(),synced_at=now()
+                        WHERE id=%s""", (Jsonb(external), campaign["id"]))
+        core.audit(conn, business_id, "ad.launched", campaign_id=campaign["id"], provider=campaign["provider"])
+        core.notify(conn, business_id, "ad_live",
+                    f"Ad for “{post['topic']}” is live{' in the sandbox' if account['sandbox'] else ''}.")
+    return True
+
+
+def sync_ads(business_id, cfg, timezone):
+    with core.db() as conn:
+        rows = conn.execute(
+            """SELECT c.*,a.provider AS account_provider,a.sandbox,a.external_id AS account_external,a.token,
+                      a.refresh_token,a.expires_at,a.status AS account_status,a.details
+               FROM ad_campaigns c JOIN ad_accounts a ON a.id=c.ad_account_id
+               WHERE c.business_id=%s AND c.status='active'""", (business_id,)).fetchall()
+    for row in rows:
+        account = {"id": row["ad_account_id"], "provider": row["account_provider"], "sandbox": row["sandbox"],
+                   "external_id": row["account_external"], "token": row["token"], "refresh_token": row["refresh_token"],
+                   "expires_at": row["expires_at"], "details": row["details"]}
+        try:
+            spend, metrics = ads.report(row, account)
+        except ads.SocialError as exc:
+            with core.db() as conn:
+                conn.execute("UPDATE ad_campaigns SET error=%s WHERE id=%s", (f"Reporting failed: {exc}", row["id"]))
+            continue
+        status, reason = "active", None
+        if spend >= Decimal(row["total_budget"]) * Decimal("0.995"):
+            status, reason = "completed", "Total budget reached."
+        elif core.utcnow() >= row["end_at"]:
+            status, reason = "completed", "Campaign end date reached."
+        if status != "active":
+            try:
+                ads.set_active(row, account, False)
+            except ads.SocialError as exc:
+                reason = f"{reason} Pausing on the platform failed ({exc}); it stops at its end date."
+        with core.db() as conn:
+            conn.execute("""UPDATE ad_campaigns SET spend=%s,metrics=%s,synced_at=now(),status=%s,
+                            error=CASE WHEN %s::text IS NULL THEN NULL ELSE %s END WHERE id=%s""",
+                         (spend, Jsonb(metrics), status, reason, reason, row["id"]))
+            if status == "completed":
+                core.notify(conn, business_id, "ad_done", f"Ad campaign #{row['id']} finished. {reason}")
+    if cfg.ads_monthly_cap > 0:
+        start, end = month_bounds(timezone)
+        with core.db() as conn:
+            spent = conn.execute("""SELECT COALESCE(sum(spend),0) AS total FROM ad_campaigns
+                                    WHERE business_id=%s AND start_at>=%s AND start_at<%s""",
+                                 (business_id, start, end)).fetchone()["total"]
+        if spent >= Decimal(str(cfg.ads_monthly_cap)):
+            pause_all(business_id, "Monthly ad budget cap reached.")
+
+
+def pause_all(business_id, reason):
+    with core.db() as conn:
+        rows = conn.execute(
+            """SELECT c.*,a.provider AS account_provider,a.sandbox,a.external_id AS account_external,a.token,
+                      a.refresh_token,a.expires_at FROM ad_campaigns c JOIN ad_accounts a ON a.id=c.ad_account_id
+               WHERE c.business_id=%s AND c.status='active'""", (business_id,)).fetchall()
+    for row in rows:
+        account = {"id": row["ad_account_id"], "provider": row["account_provider"], "sandbox": row["sandbox"],
+                   "external_id": row["account_external"], "token": row["token"], "refresh_token": row["refresh_token"],
+                   "expires_at": row["expires_at"]}
+        try:
+            ads.set_active(row, account, False)
+            paused, note = True, reason
+        except ads.SocialError as exc:
+            paused, note = False, f"{reason} Pausing failed: {exc}. Pause it in the ad account."
+        with core.db() as conn:
+            conn.execute("UPDATE ad_campaigns SET status=%s,error=%s WHERE id=%s",
+                         ("paused" if paused else "active", note, row["id"]))
+    if rows:
+        with core.db() as conn:
+            core.notify(conn, business_id, "ad_paused", f"{len(rows)} ad campaign(s) paused. {reason}")
+
+
+def recover_interrupted():
+    with core.db() as conn:
+        for row in conn.execute("""UPDATE ad_campaigns SET status='failed',uncertain=true,
+                                   error='Launch was interrupted. Check the ad account before relaunching.'
+                                   WHERE status='launching' RETURNING business_id,id""").fetchall():
+            core.notify(conn, row["business_id"], "ad_failed", f"Ad campaign #{row['id']} launch was interrupted.")
+        conn.execute("""UPDATE comments SET status='failed',
+                        error='Sending was interrupted. Check the platform before sending again.' WHERE status='sending'""")
+
+
+# ---------- worker ----------
+
+def business_tick(state):
+    business_id = state["business_id"]
+    cfg = growth_settings(state["settings"])
+    ai_ready = not state["paused_until"] or state["paused_until"] <= core.utcnow()
+    busy = False
+    try:
+        if ai_ready:
+            busy |= write_ad_copy(business_id)
+        busy |= launch_ads(business_id)
+        if due(state["ads_synced_at"], timedelta(minutes=30)):
+            with core.db() as conn:
+                mark(conn, business_id, "ads_synced_at")
+            sync_ads(business_id, cfg, state["timezone"])
+        if due(state["comments_synced_at"], timedelta(minutes=cfg.comment_sync_minutes)):
+            with core.db() as conn:
+                mark(conn, business_id, "comments_synced_at")
+            sync_comments(business_id, cfg)
+        if ai_ready:
+            busy |= analyze_comments(business_id, cfg)
+        busy |= send_replies(business_id)
+        if due(state["metrics_synced_at"], timedelta(hours=6)):
+            with core.db() as conn:
+                mark(conn, business_id, "metrics_synced_at")
+            sync_metrics(business_id)
+        if ai_ready and cfg.learning_enabled and due(state["learned_at"], timedelta(days=cfg.learning_days)):
+            with core.db() as conn:
+                mark(conn, business_id, "learned_at")
+            learn(business_id)
+    except GenerationError as exc:
+        with core.db() as conn:
+            conn.execute("""UPDATE growth_state SET last_error=%s,paused_until=now()+interval '15 minutes'
+                            WHERE business_id=%s""", (f"AI unavailable: {exc}", business_id))
+        log.warning("Growth AI work for business %s paused: %s", business_id, exc)
+    return busy
+
+
+def tick():
+    with core.db() as guard:
+        if not guard.execute("SELECT pg_try_advisory_lock(%s,hashtext(current_schema())) AS held",
+                             (GROWTH_LOCK,)).fetchone()["held"]:
+            return False
+        guard.commit()
+        if not getattr(tick, "recovered", False):
+            recover_interrupted()
+            tick.recovered = True
+        with core.db() as conn:
+            conn.execute("INSERT INTO growth_state(business_id) SELECT id FROM businesses ON CONFLICT DO NOTHING")
+            states = conn.execute("""SELECT g.*,b.timezone FROM growth_state g JOIN businesses b ON b.id=g.business_id
+                                     JOIN profiles p ON p.business_id=b.id""").fetchall()
+        busy = False
+        for state in states:
+            try:
+                busy |= business_tick(state)
+            except Exception as exc:
+                log.error("Growth work for business %s failed with %s: %s", state["business_id"], type(exc).__name__, exc)
+                with core.db() as conn:
+                    conn.execute("UPDATE growth_state SET last_error=%s WHERE business_id=%s",
+                                 ("Background work failed. See the growth worker log.", state["business_id"]))
+        return busy

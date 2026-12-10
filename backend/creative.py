@@ -79,6 +79,13 @@ def art_dimensions(direction):
 
 def generate_art(profile, brief, cfg, reference=None, *, seed=None):
     direction = brief["direction"]
+    if cfg.image_mode == "claude":
+        from .ai import Claude, GenerationError
+        try:
+            svg = Claude(cfg).illustration(art_prompt(profile,brief,direction),*art_dimensions(direction))
+        except GenerationError as exc:
+            raise media.ImageServiceError(f"Claude artwork failed. {exc}") from exc
+        return "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode("ascii")
     try:
         return media.ComfyUI(cfg).generate(art_prompt(profile,brief,direction),reference,
                                            dimensions=art_dimensions(direction),seed=seed)
@@ -89,6 +96,8 @@ def generate_art(profile, brief, cfg, reference=None, *, seed=None):
 def embedded_image(image):
     if image is None:
         return None
+    if isinstance(image,str):  # an SVG data URL drawn by Claude
+        return image
     data = io.BytesIO()
     image.save(data,format="PNG")
     return "data:image/png;base64," + base64.b64encode(data.getvalue()).decode("ascii")
